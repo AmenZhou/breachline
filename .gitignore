@@ -1,0 +1,6 @@
+node_modules/
+dist/
+ai-agent/node_modules/
+ai-agent/logs/
+.env*
+.DS_Store

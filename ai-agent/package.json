@@ -1,0 +1,15 @@
+{
+  "name": "breachline-ai-agent",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Heuristic playtest agent for Breachline (BL-49): plays a match headless through window.__game and writes a JSONL log",
+  "type": "module",
+  "scripts": {
+    "start": "node agent.js",
+    "report": "node report.js",
+    "install-browsers": "npx playwright install chromium"
+  },
+  "dependencies": {
+    "playwright": "^1.49.0"
+  }
+}
