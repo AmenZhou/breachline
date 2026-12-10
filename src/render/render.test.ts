@@ -8,11 +8,12 @@ import { saltworks } from '../map/saltworks'
 import { createState, equip, type SimEvent } from '../sim/state'
 import { FEEDBACK } from '../sim/tuning'
 import { root } from '../testing/files'
-import { EFFECTS_BUDGET, longshoreScene, saltworksScene, tally } from '../testing/scenes'
+import { EFFECTS_BUDGET, longshoreScene, saltworksScene, stubTextures, tally } from '../testing/scenes'
 import { BLAST, createEffects } from './effects'
 import { LOOK, shadowHalfExtent } from './look'
 import { buildScene, followCamera, precompileScene } from './scene'
 import { createViewGun } from './viewgun'
+import { WORLD, type WorldTextures, worldTexturesComplete } from './world'
 
 describe('draw calls (BL-41, BL-88, BL-98, BL-100, BL-102)', () => {
   it('the scene of the 93-box map with 11 figures, 64 bullet holes and every effect at its maximum counts under 300 draw calls (the tally above, about 200; on Longshore with 15 figures about 232), and the map boxes are one InstancedMesh per material', () => {
@@ -79,7 +80,7 @@ describe('draw calls (BL-41, BL-88, BL-98, BL-100, BL-102)', () => {
     }
   })
 
-  it("the scene's programs are compiled before the first live frame: compile is called with the full scene once at setup", () => {
+  it('the scene\'s programs are compiled before the first live frame: compile is called with the full scene once at setup', () => {
     const { scene } = saltworksScene()
     const camera = new THREE.PerspectiveCamera()
     const before = tally(scene)
@@ -101,9 +102,9 @@ describe('draw calls (BL-41, BL-88, BL-98, BL-100, BL-102)', () => {
     )
     expect(calls).toEqual(['compile', 'render']) // compile once, then one frame for the shadow depth programs
     // the world, the first-person gun and the figures are in the scene at that moment, with the figure material both opaque and fading
-    const lambertVertex = seen.filter((m) => m instanceof THREE.MeshLambertMaterial && m.vertexColors)
-    expect(lambertVertex.some((m) => !m.transparent)).toBe(true)
-    expect(lambertVertex.some((m) => m.transparent)).toBe(true)
+    const standIns = seen.filter((m) => m instanceof THREE.MeshStandardMaterial && m.vertexColors && m.customProgramCacheKey() === 'bl-figure')
+    expect(standIns.some((m) => !m.transparent)).toBe(true)
+    expect(standIns.some((m) => m.transparent)).toBe(true)
     expect(seen.some((m) => m instanceof THREE.MeshBasicMaterial && m.transparent)).toBe(true) // blast and bullet hole
     expect(seen.some((m) => m instanceof THREE.MeshBasicMaterial && !m.transparent)).toBe(true) // missile tail
     const sky = scene.userData.sky as THREE.Mesh
@@ -123,6 +124,32 @@ describe('draw calls (BL-41, BL-88, BL-98, BL-100, BL-102)', () => {
       dispose.mockRestore()
     }
   })
+
+  it('the precompile\'s opaque and fading stand-ins are BL-104 figure materials with the env map even when no gun and no figure is in the scene', () => {
+    const envMap = new THREE.Texture()
+    const stand = precompileScene({ compile: () => new Set(), render: () => undefined }, new THREE.Scene(), new THREE.PerspectiveCamera(), envMap)
+    const figures = stand.filter((m): m is THREE.MeshStandardMaterial => m instanceof THREE.MeshStandardMaterial && m.customProgramCacheKey() === 'bl-figure')
+    expect(figures).toHaveLength(2)
+    expect(figures.filter((m) => !m.transparent)).toHaveLength(1)
+    expect(figures.filter((m) => m.transparent)).toHaveLength(1)
+    figures.forEach((m) => {
+      expect(m.vertexColors).toBe(true)
+      expect(m.envMap).toBe(envMap)
+    })
+  })
+
+  it('a second precompile after a lost context disposes the first one\'s five stand-in materials and returns five new ones, so a restore does not add five more', () => {
+    const { scene } = saltworksScene()
+    const gl = { compile: () => new Set<THREE.Object3D>() as never, render: () => undefined }
+    const camera = new THREE.PerspectiveCamera()
+    const first = precompileScene(gl, scene, camera)
+    expect(first).toHaveLength(5)
+    const disposed = first.map((m) => vi.spyOn(m, 'dispose'))
+    const second = precompileScene(gl, scene, camera, null, first)
+    disposed.forEach((d) => expect(d).toHaveBeenCalledTimes(1))
+    expect(second).toHaveLength(5)
+    expect(second.some((m) => first.includes(m))).toBe(false)
+  })
 })
 
 describe('Longshore scene (BL-92)', () => {
@@ -138,6 +165,33 @@ describe('Longshore scene (BL-92)', () => {
     expect(main).toBe(1 + 3 + boxMeshes + 1 + 15 * 8 + FEEDBACK.maxHoles + 3) // ground, 3 capture discs, one mesh per material, the sky, 15 figures of 8 meshes, holes, the first-person gun
     expect(main + EFFECTS_BUDGET).toBe(228)
     expect(main + shadow + EFFECTS_BUDGET).toBeLessThan(300)
+  })
+})
+
+describe('figure triangles (BL-103)', () => {
+  it('a Longshore scene with 15 figures all near has at most 250,000 figure triangles and all far at most 45,000, and the draw calls are the same in both', () => {
+    const tris = (level: 'near' | 'far') => {
+      const { scene, state, actors } = longshoreScene()
+      state.player.pos = [state.bots[0]!.pos[0] + (level === 'near' ? 5 : 20), state.bots[0]!.pos[1], state.bots[0]!.pos[2]]
+      for (const b of state.bots) b.pos = [...state.bots[0]!.pos] // all 15 figures stand where the first one does, so they share its distance
+      actors.update(state)
+      let triangles = 0
+      let draws = 0
+      actors.group.traverseVisible((o) => {
+        const m = o as THREE.Mesh
+        if (!m.isMesh) return
+        draws++
+        const g = m.geometry
+        triangles += (g.index ? g.index.count : g.getAttribute('position').count) / 3
+      })
+      return { triangles, draws, scene }
+    }
+    const [near, far] = [tris('near'), tris('far')]
+    expect(near.triangles).toBeLessThanOrEqual(250_000)
+    expect(far.triangles).toBeLessThanOrEqual(45_000)
+    expect(far.triangles).toBeLessThan(near.triangles)
+    expect(far.draws).toBe(near.draws)
+    expect(near.draws).toBe(15 * 8)
   })
 })
 
@@ -162,12 +216,14 @@ const hashOf = (i: number): number => {
   return x - Math.floor(x)
 }
 const bothMaps: [string, MapData][] = [['Saltworks', saltworks], ['Longshore', longshore]]
+/** Each map as BL-102's plain scene and as the textured scene of BL-105 (the colour lines run for both scene kinds). */
+const bothKinds: [string, MapData, WorldTextures | null][] = bothMaps.flatMap(([n, m]): [string, MapData, WorldTextures | null][] => [[n, m, null], [`${n} textured`, m, stubTextures()]])
 
 describe('palette and instance colours (BL-102, S1)', () => {
   it('the box meshes have the palette colour of each material (container white), glass keeps transparent true, opacity 0.3, DoubleSide and no depth write, and every box instance has an instance colour', () => {
     const want: Record<string, number> = { concrete: 0xd8d0bf, metal: 0x2a8478, wood: 0xa8794a, water: 0x19b3c4, container: 0xffffff, glass: 0xbfeeea }
-    for (const [name, map] of bothMaps) {
-      const { boxInstances } = buildScene(map)
+    for (const [name, map, textures] of bothKinds) {
+      const { boxInstances } = buildScene(map, textures)
       for (const inst of boxInstances) {
         const mat = inst.mesh.material as THREE.MeshLambertMaterial
         expect(mat.color.getHex(), `${name} ${inst.material}`).toBe(want[inst.material])
@@ -187,9 +243,10 @@ describe('palette and instance colours (BL-102, S1)', () => {
   it('instance colours: a non-container box has the grey factor 0.92 + 0.08 × hash(b + 7) (between 0.92 and 1.0 on all channels), a container takes entry floor(hash(b) × 4) of the four container colours, all four colours occur on Saltworks and on Longshore, and two builds of the scene give equal colours', () => {
     const containers = [0xcf5a45, 0x3a9a9c, 0xe6c04a, 0xe4e0d4] // brick, teal, mustard, off-white
     const counts: Record<string, number[]> = { Saltworks: [3, 2, 1, 5], Longshore: [5, 14, 6, 6] }
-    for (const [name, map] of bothMaps) {
-      const a = buildScene(map).boxInstances
-      const b = buildScene(map).boxInstances
+    for (const [kind, map, textures] of bothKinds) {
+      const name = kind.split(' ')[0]!
+      const a = buildScene(map, textures).boxInstances
+      const b = buildScene(map, textures).boxInstances
       const seen = [0, 0, 0, 0]
       for (const inst of a) {
         const c = inst.mesh.getColorAt(inst.instanceId, new THREE.Color())
@@ -291,9 +348,13 @@ describe('light, sky and fog (BL-102, S1)', () => {
 })
 
 describe('shadows (BL-102, S2)', () => {
-  it('with LOOK.shadows true, shadow flags by object type: the concrete, metal, wood and container meshes cast and receive; water receives and does not cast; glass and the sky do neither; the ground receives and does not cast; no mesh in actors.group (a figure that has been dead for 1.0 s and one alive), the first-person gun group, the decals group, the effects group (a missile and a blast) or a capture-point disc casts or receives', () => {
+  it('with LOOK.shadows true, shadow flags by object type: the concrete, metal, wood and container meshes cast and receive; water receives and does not cast; glass and the sky do neither; the ground receives and does not cast; no mesh in actors.group (a figure that has been dead for 1.0 s and one alive), the first-person gun group, the decals group, the effects group (a missile and a blast) or a capture-point disc casts or receives; and the scene\'s sun has `shadow.radius` equal to `LOOK.shadow.radius` (2.5; `look.test.ts` pins only the constant)', () => {
     expect(LOOK.shadows).toBe(true)
     const { scene, state, actors, decals, viewGun } = saltworksScene()
+    let sun!: THREE.DirectionalLight
+    scene.traverse((o) => ((o as THREE.DirectionalLight).isDirectionalLight ? (sun = o as THREE.DirectionalLight) : 0))
+    expect(sun.shadow.radius).toBe(LOOK.shadow.radius)
+    expect(sun.shadow.radius).toBe(2.5)
     state.bots[0]!.alive = false
     state.bots[0]!.deathTick = state.tick
     state.tick += 60 // dead for 1.0 s: still there, not yet fading
@@ -361,6 +422,178 @@ describe('shadows (BL-102, S2)', () => {
       expect([cam.left, cam.top, cam.bottom]).toEqual([-cam.right, cam.right, -cam.right])
       expect(sun.shadow.bias).toBe(-0.0004)
       expect(sun.shadow.normalBias).toBe(0.04)
+    }
+  })
+})
+
+describe('the textured world (BL-105, BL-106)', () => {
+  const triangles = (scene: THREE.Scene): number => {
+    let n = 0
+    scene.traverseVisible((o) => {
+      const m = o as THREE.Mesh
+      if (!m.isMesh || !m.geometry) return
+      const g = m.geometry
+      n += ((g.index ? g.index.count : g.getAttribute('position').count) / 3) * ((o as THREE.InstancedMesh).isInstancedMesh ? (o as THREE.InstancedMesh).count : 1)
+    })
+    return n
+  }
+
+  /** The three textures the shader really samples: what `onBeforeCompile` binds to `tDiff`, `tNor` and `tArm` (run on a fake shader object). */
+  const shaderTextures = (mat: THREE.MeshStandardMaterial): Record<string, unknown> => {
+    const std = THREE.ShaderLib.standard
+    const shader = { vertexShader: std.vertexShader, fragmentShader: std.fragmentShader, uniforms: {} as Record<string, { value: unknown }> }
+    mat.onBeforeCompile(shader as unknown as THREE.WebGLProgramParametersWithUniforms, {} as THREE.WebGLRenderer)
+    return { tDiff: shader.uniforms.tDiff!.value, tNor: shader.uniforms.tNor!.value, tArm: shader.uniforms.tArm!.value }
+  }
+
+  it('buildScene(map, textures) with a stub set (1 x 1 data textures) gives one MeshStandardMaterial per material for concrete, container, metal and wood and one for the ground, each holding the same three Texture objects for every instance, water Lambert with the BL-102 patch, glass unchanged, and the map boxes still one InstancedMesh per material (6)', () => {
+    for (const [name, map] of bothMaps) {
+      const textures = stubTextures()
+      const { scene, boxInstances } = buildScene(map, textures)
+      const meshes = new Set(boxInstances.map((i) => i.mesh))
+      expect(meshes.size, name).toBe(6)
+      const byMaterial = new Map<string, THREE.Material>()
+      for (const inst of boxInstances) {
+        // one material per box material, shared by every instance
+        expect(byMaterial.get(inst.material) ?? inst.mesh.material, `${name} ${inst.material}`).toBe(inst.mesh.material)
+        byMaterial.set(inst.material, inst.mesh.material as THREE.Material)
+      }
+      for (const m of ['concrete', 'container', 'metal', 'wood'] as const) {
+        const mat = byMaterial.get(m) as THREE.MeshStandardMaterial
+        expect(mat, `${name} ${m}`).toBeInstanceOf(THREE.MeshStandardMaterial)
+        expect(shaderTextures(mat), `${name} ${m} samplers`).toEqual({ tDiff: textures[m].diff, tNor: textures[m].nor, tArm: textures[m].arm })
+        expect([mat.roughness, mat.metalness, mat.vertexColors, mat.envMap]).toEqual([0.92, 0, false, null])
+      }
+      const ground = (scene.children.find((o) => o.userData.ground) as THREE.Mesh).material as THREE.MeshStandardMaterial
+      expect(ground).toBeInstanceOf(THREE.MeshStandardMaterial)
+      expect(shaderTextures(ground), `${name} ground samplers`).toEqual({ tDiff: textures.ground.diff, tNor: textures.ground.nor, tArm: textures.ground.arm })
+      const water = byMaterial.get('water') as THREE.MeshLambertMaterial
+      expect(water).toBeInstanceOf(THREE.MeshLambertMaterial)
+      expect(water.defines?.BL_BOX, 'the BL-102 patch').toBeDefined()
+      const glass = byMaterial.get('glass') as THREE.MeshLambertMaterial
+      expect(glass).toBeInstanceOf(THREE.MeshLambertMaterial)
+      expect([glass.transparent, glass.opacity, glass.side, glass.depthWrite, glass.defines?.BL_BOX]).toEqual([true, 0.3, THREE.DoubleSide, false, undefined])
+      expect(scene.environment, 'no environment map').toBeNull()
+    }
+  })
+
+  it('with textures, material.color is LOOK.palette[material] (container white), every box instance still has its instance colour (BL-102 grey factor or container colour), and two builds give equal colours', () => {
+    for (const [name, map] of bothMaps) {
+      const a = buildScene(map, stubTextures())
+      const b = buildScene(map, stubTextures())
+      for (const inst of a.boxInstances) {
+        const mat = inst.mesh.material as THREE.MeshStandardMaterial
+        expect(mat.color.getHex(), `${name} ${inst.material}`).toBe((LOOK.palette as Record<string, number>)[inst.material])
+        const c = inst.mesh.getColorAt(inst.instanceId, new THREE.Color())
+        expect(Math.min(c.r, c.g, c.b)).toBeGreaterThan(0)
+        expect(c.equals(b.boxInstances[inst.boxIndex]!.mesh.getColorAt(inst.instanceId, new THREE.Color())), `${name} box ${inst.boxIndex}`).toBe(true)
+        // the colours are the ones of the plain scene
+        const plain = buildScene(map).boxInstances[inst.boxIndex]!
+        expect(c.equals(plain.mesh.getColorAt(plain.instanceId, new THREE.Color())), `${name} box ${inst.boxIndex} as plain`).toBe(true)
+      }
+    }
+    expect(LOOK.palette.container).toBe(0xffffff)
+  })
+
+  it('with textures the draw-call tally is 197 / 229 (main pass with the effects budget), 201 / 233 with the 4 shadow casters and 202 / 234 as renderer.info counts, under 300; without textures, with WORLD.enabled false, or with a null set it is still 196 / 228 / 200 / 232 / 201 / 233', () => {
+    const glassTwice = (scene: THREE.Scene): number => {
+      let twice = 0
+      scene.traverseVisible((o) => {
+        const m = (o as THREE.Mesh).material as THREE.Material | undefined
+        if ((o as THREE.Mesh).isMesh && m?.transparent && m.side === THREE.DoubleSide) twice++
+      })
+      return twice
+    }
+    const check = (scene: THREE.Scene, main: number, total: number, info: number, label: string): void => {
+      const t = tally(scene)
+      expect(t.main + EFFECTS_BUDGET, `${label} main pass`).toBe(main)
+      expect(t.shadow, `${label} shadow casters`).toBe(4)
+      expect(t.main + t.shadow + EFFECTS_BUDGET, `${label} object tally`).toBe(total)
+      expect(t.main + t.shadow + EFFECTS_BUDGET + glassTwice(scene), `${label} renderer.info`).toBe(info)
+      expect(info).toBeLessThan(300)
+    }
+    for (const [make, plain, textured, name] of [[saltworksScene, [196, 200, 201], [197, 201, 202], 'Saltworks'], [longshoreScene, [228, 232, 233], [229, 233, 234], 'Longshore']] as const) {
+      check(make(stubTextures()).scene, textured[0], textured[1], textured[2], `${name} textured`)
+      check(make().scene, plain[0], plain[1], plain[2], `${name} without textures`)
+      check(make(null).scene, plain[0], plain[1], plain[2], `${name} null set`)
+      WORLD.enabled = false
+      try {
+        check(make(stubTextures()).scene, plain[0], plain[1], plain[2], `${name} WORLD.enabled false`)
+      } finally {
+        WORLD.enabled = true
+      }
+    }
+  })
+
+  it('a null set builds today\'s scene: the same materials, no trim mesh, a plain ground plane', () => {
+    for (const [name, map] of bothMaps) {
+      const a = buildScene(map, null)
+      const b = buildScene(map)
+      expect(a.scene.children.length, name).toBe(b.scene.children.length)
+      expect(a.contactTexture).toBeNull()
+      expect(a.scene.children.some((o) => o.userData.trim)).toBe(false)
+      const ground = a.scene.children.find((o) => o.userData.ground) as THREE.Mesh
+      expect(ground.geometry).toBeInstanceOf(THREE.PlaneGeometry)
+      expect((ground.geometry as THREE.PlaneGeometry).parameters).toMatchObject({ width: map.bounds.max[0] - map.bounds.min[0], height: map.bounds.max[2] - map.bounds.min[2] })
+      for (const inst of a.boxInstances) {
+        const mat = inst.mesh.material as THREE.Material
+        expect(mat, `${name} ${inst.material}`).toBeInstanceOf(THREE.MeshLambertMaterial)
+        expect((mat as THREE.MeshLambertMaterial).defines?.BL_BOX !== undefined, `${name} ${inst.material} patched`).toBe(inst.material !== 'glass')
+      }
+    }
+  })
+
+  it('a set with a missing map (one of the 15 undefined, or not a Texture) builds today\'s scene as a null set does, and worldTexturesComplete is true only for a full set (BL-105 Fallback, code review 2, C4)', () => {
+    expect(worldTexturesComplete(stubTextures())).toBe(true)
+    expect(worldTexturesComplete(null)).toBe(false)
+    for (const [name, map] of bothMaps) {
+      for (const broken of [undefined, {}]) {
+        const set = stubTextures()
+        ;(set.wood as unknown as Record<string, unknown>).nor = broken
+        expect(worldTexturesComplete(set), name).toBe(false)
+        const a = buildScene(map, set)
+        expect(a.contactTexture, name).toBeNull()
+        expect(a.scene.children.some((o) => o.userData.trim), name).toBe(false)
+        for (const inst of a.boxInstances) expect(inst.mesh.material, `${name} ${inst.material}`).toBeInstanceOf(THREE.MeshLambertMaterial)
+      }
+    }
+  })
+
+  it('with textures the shadow flags are BL-102\'s plus the trim mesh: the 4 casters are the map\'s InstancedMeshes, the trim mesh casts nothing and receives, soldiers and the first-person gun cast and receive nothing', () => {
+    expect(LOOK.shadows).toBe(true)
+    for (const make of [saltworksScene, longshoreScene]) {
+      const { scene, boxInstances, actors, viewGun } = make(stubTextures())
+      const mapMeshes = new Set<THREE.Object3D>(boxInstances.map((i) => i.mesh))
+      const casters: THREE.Object3D[] = []
+      scene.traverse((o) => ((o as THREE.Mesh).isMesh && o.castShadow ? casters.push(o) : 0))
+      expect(casters).toHaveLength(4)
+      for (const c of casters) expect(mapMeshes.has(c) && (c as THREE.InstancedMesh).isInstancedMesh).toBe(true)
+      const trim = scene.children.find((o) => o.userData.trim)!
+      expect([trim.castShadow, trim.receiveShadow]).toEqual([false, true])
+      expect(mapMeshes.has(trim)).toBe(false)
+      const by: Record<string, [boolean, boolean]> = { concrete: [true, true], metal: [true, true], wood: [true, true], container: [true, true], water: [false, true], glass: [false, false] }
+      for (const o of scene.children) if (o.userData.material) expect([o.castShadow, o.receiveShadow], o.userData.material).toEqual(by[o.userData.material as string])
+      expect([scene.children.find((o) => o.userData.ground)!.castShadow, scene.children.find((o) => o.userData.ground)!.receiveShadow]).toEqual([false, true])
+      for (const group of [actors.group, viewGun.object]) {
+        let meshes = 0
+        group.traverse((o) => {
+          if (!(o as THREE.Mesh).isMesh) return
+          meshes++
+          expect([o.castShadow, o.receiveShadow]).toEqual([false, false])
+        })
+        expect(meshes).toBeGreaterThan(0)
+      }
+    }
+  })
+
+  it('textured world draw calls and triangles: main pass +1 on both maps, and the added triangles are at most 12,000 on Longshore and 2,400 on Saltworks', () => {
+    for (const [name, map, limit] of [['Saltworks', saltworks, 2400], ['Longshore', longshore, 12_000]] as const) {
+      const plain = buildScene(map)
+      const textured = buildScene(map, stubTextures())
+      expect(tally(textured.scene).main - tally(plain.scene).main, `${name} main pass`).toBe(1)
+      const added = triangles(textured.scene) - triangles(plain.scene)
+      expect(added, `${name} added triangles`).toBeLessThanOrEqual(limit)
+      expect(added, `${name} added triangles`).toBeGreaterThan(limit - 1500)
     }
   })
 })

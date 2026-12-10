@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import fs from 'node:fs'
 import path from 'node:path'
 import { GUN_NAMES } from './sim/tuning'
 import { filesUnder, isTest, read, rel, root } from './testing/files'
@@ -10,10 +11,31 @@ const BANNED = [
   'Ghost', 'Soap', 'Price', 'Gaz', 'Makarov',
 ]
 
+/** The extensions of image, texture and font files: a texture or font in any of these formats counts as an image file (BL-105). */
+const IMAGE_EXT = 'png|jpe?g|webp|avif|bmp|tga|tiff?|dds|ktx2?|basis|hdr|exr|svg|gif|ico|woff2?|ttf|otf|eot'
+const IMAGE = new RegExp(`\\.(${IMAGE_EXT})$`, 'i')
+/** The files the banned-word scan reads as text: src/, maps/, index.html and public/, without the test files and without the image files (binary). */
+const scanned = (): string[] =>
+  [...filesUnder('src', /\.(ts|json|html|css)$/), ...filesUnder('maps', /\.json$/), ...filesUnder('public', /.*/), path.join(root, 'index.html')].filter((f) => !isTest(f) && !IMAGE.test(f))
+
+/** Every file of the repo (not node_modules, dist, ai-agent/logs or .git) that is an image, texture or font by its extension. */
+function imagesInRepo(): string[] {
+  const skip = (dir: string): boolean => ['node_modules', 'dist', '.git'].includes(path.basename(dir)) || dir === path.join(root, 'ai-agent', 'logs')
+  const out: string[] = []
+  const walk = (dir: string): void => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name)
+      if (e.isDirectory()) (skip(p) ? undefined : walk(p))
+      else if (IMAGE.test(e.name)) out.push(p)
+    }
+  }
+  walk(root)
+  return out
+}
+
 describe('original content (BL-13)', () => {
   it('no word of the banned list (C13) appears, case-insensitive whole word, in src/, maps/, index.html or public/', () => {
-    const files = [...filesUnder('src', /\.(ts|json|html|css)$/), ...filesUnder('maps', /\.json$/), ...filesUnder('public', /.*/), path.join(root, 'index.html')]
-      .filter((f) => !isTest(f))
+    const files = scanned()
     const hits: string[] = []
     for (const f of files) {
       const text = read(f)
@@ -22,13 +44,58 @@ describe('original content (BL-13)', () => {
     expect(hits).toEqual([])
     expect(files.length).toBeGreaterThan(10)
   })
-  it('no image, texture or font file is added: src/render and public contain no .png, .jpg, .jpeg, .webp, .hdr, .exr, .svg, .woff, .woff2 or .ttf file (an absent or empty public folder passes), and no TextureLoader, CanvasTexture or image URL is used in src/render', () => {
-    const assets = [...filesUnder('src/render', /.*/), ...filesUnder('public', /.*/)].filter((f) => /\.(png|jpe?g|webp|hdr|exr|svg|woff2?|ttf)$/i.test(f))
-    expect(assets.map(rel)).toEqual([])
-    for (const f of filesUnder('src/render', /\.ts$/).filter((f) => !isTest(f))) {
-      const text = read(f)
-      expect(text, rel(f)).not.toMatch(/TextureLoader|CanvasTexture|ImageLoader|\.(png|jpe?g|webp|hdr|exr|svg)\b|https?:\/\//i)
+  it('no non-test .ts file under src/ switches type checking off with a ts-nocheck comment (the ported figure and gun files are typed)', () => {
+    const files = filesUnder('src', /\.ts$/).filter((f) => !isTest(f))
+    expect(files.filter((f) => /^\s*\/\/\s*@ts-nocheck/m.test(read(f))).map(rel)).toEqual([])
+    expect(files.length).toBeGreaterThan(30)
+  })
+  it('image files exist only under public/textures/world/ and public/textures/figures/ and every one is listed in the CREDITS.md of its folder (an image, texture or font anywhere else in the repo outside node_modules, dist and ai-agent/logs fails; BL-105 and BL-107)', () => {
+    const worldDir = path.join(root, 'public/textures/world')
+    const figuresDir = path.join(root, 'public/textures/figures')
+    const all = imagesInRepo()
+    expect(all.filter((f) => !f.startsWith(worldDir + path.sep) && !f.startsWith(figuresDir + path.sep)).map(rel)).toEqual([])
+    for (const [dir, name] of [[worldDir, 'world'], [figuresDir, 'figures']] as const) {
+      const credits = read(path.join(dir, 'CREDITS.md'))
+      for (const f of all.filter((x) => x.startsWith(dir + path.sep))) expect(credits, rel(f)).toContain(`${name}/${path.relative(dir, f).split(path.sep).join('/')}`)
     }
+    expect(all.filter((f) => f.startsWith(worldDir + path.sep)).length, 'the 15 files of BL-105').toBe(15)
+    expect(all.filter((f) => f.startsWith(figuresDir + path.sep)).length, 'the 4 files of BL-107').toBe(4)
+  })
+  it('TextureLoader appears only in src/render/world.ts among the non-test .ts files under src/render/ (the scope of BL-105\'s line), whose image names are exactly 19 distinct names: the 15 of BL-105 and the 4 figure files (the 5 figure files are those 4 and one of the 15); no other file there names an image, a canvas texture, an image loader or a URL', () => {
+    const banned = new RegExp(`TextureLoader|CanvasTexture|ImageLoader|[\\w-]+\\.(${IMAGE_EXT})\\b|https?:\\/\\/`, 'i')
+    const credits = read(path.join(root, 'public/textures/world/CREDITS.md')) + read(path.join(root, 'public/textures/figures/CREDITS.md'))
+    const listed = new Set([...credits.matchAll(/(?:world|figures)\/[\w-]+\/([\w-]+\.jpg)/g)].map((m) => m[1]))
+    expect(listed.size).toBe(19)
+    const files = filesUnder('src/render', /\.ts$/).filter((f) => !isTest(f))
+    expect(files.map(rel)).toContain('src/render/world.ts')
+    for (const f of files) {
+      const text = read(f)
+      if (path.basename(f) !== 'world.ts') {
+        expect(text, rel(f)).not.toMatch(banned)
+        continue
+      }
+      expect(text).toMatch(/TextureLoader/)
+      const names = [...text.matchAll(/[\w-]+\.(?:png|jpe?g|webp|hdr|exr|svg)\b/gi)].map((m) => m[0])
+      expect(new Set(names), 'the image names of world.ts').toEqual(listed)
+    }
+  })
+  it('the image-file rules know the common image, texture and font extensions: .avif, .bmp, .tga, .tif, .dds, .ktx, .ktx2, .basis, .otf and .eot as well as the old ones, and a .ts or .md name is not one (code review 2, C8)', () => {
+    for (const ext of ['png', 'jpg', 'jpeg', 'webp', 'avif', 'bmp', 'tga', 'tif', 'tiff', 'dds', 'ktx', 'ktx2', 'basis', 'hdr', 'exr', 'svg', 'gif', 'ico', 'woff', 'woff2', 'ttf', 'otf', 'eot', 'JPG']) expect(IMAGE.test(`a.${ext}`), ext).toBe(true)
+    for (const name of ['a.ts', 'a.md', 'a.json', 'a.jpg.md', 'ktx2']) expect(IMAGE.test(name), name).toBe(false)
+    // the TextureLoader line of src/render uses the same list for the names inside the code
+    expect(new RegExp(`[\\w-]+\\.(${IMAGE_EXT})\\b`, 'i').test('load("x.ktx2")')).toBe(true)
+  })
+  it('the banned-word scan skips the listed image files', () => {
+    // a random byte run of a binary file must not be able to match a banned word, so the scan never reads them
+    const files = scanned()
+    const worldFiles = filesUnder('public/textures/world', /\.jpg$/)
+    const figureFiles = filesUnder('public/textures/figures', /\.jpg$/)
+    expect(worldFiles).toHaveLength(15)
+    expect(figureFiles).toHaveLength(4)
+    for (const f of [...worldFiles, ...figureFiles]) expect(files, rel(f)).not.toContain(f)
+    expect(files.some((f) => /\.jpg$/.test(f))).toBe(false)
+    expect(files.map(rel)).toContain('public/textures/world/CREDITS.md') // the text files of the folders are still read
+    expect(files.map(rel)).toContain('public/textures/figures/CREDITS.md')
   })
   it('no banned name (C13) in the new gun names: Harrier, Gannet, Wren, Petrel and Hailstone', () => {
     const names = ['harrier', 'gannet', 'wren', 'petrel', 'hailstone'].map((id) => GUN_NAMES[id])

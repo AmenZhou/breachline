@@ -15,6 +15,12 @@ describe('settings (C2, BL-72)', () => {
     expect((10 * radiansPerPixel(1.0) * 180) / Math.PI).toBeCloseTo(1.0, 9)
     expect(radiansPerPixel(2.0)).toBeCloseTo(2 * radiansPerPixel(1.0), 12)
   })
+  it('a window wider than 16:9 keeps the 16:9 vertical FOV', () => {
+    expect(verticalFov(90, 3840 / 992)).toBeCloseTo(verticalFov(90, 16 / 9), 9)
+    expect(verticalFov(90, 21 / 9, 1.25)).toBeCloseTo(verticalFov(90, 16 / 9, 1.25), 9) // ADS zoom still applies
+    expect(verticalFov(90, 4 / 3)).toBeCloseTo(73.74, 2) // narrower windows unchanged
+  })
+
   it('horizontal FOV converts to the three.js vertical FOV from the aspect ratio', () => {
     expect(verticalFov(90, 1)).toBeCloseTo(90, 9)
     expect(verticalFov(90, 16 / 9)).toBeCloseTo(58.716, 2)

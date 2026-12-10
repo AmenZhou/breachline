@@ -49,7 +49,7 @@ Coordinates:
 - `pos` of an actor is its feet (the bottom centre of its box).
 - Axes: +x east, +y up, −z north. Yaw 0 faces north (−z); a positive yaw turns left (three.js convention). Pitch is positive looking up.
 - The minimap is north-up.
-- The FOV setting is horizontal degrees; the renderer converts it to the three.js vertical FOV from the aspect ratio.
+- The FOV setting is horizontal degrees at a 16:9 window; the renderer converts it to the three.js vertical FOV from the aspect ratio, using 16:9 for any window wider than that (owner 2026-12-07, "Keep normal height, widen sides"): a wider window keeps the 16:9 vertical FOV and shows more at the sides. Narrower windows are unchanged.
 
 ## C4 Movement, stances and weapon-state rules (default; owner may change at PLAYTEST)
 

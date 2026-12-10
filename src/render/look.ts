@@ -1,7 +1,8 @@
 // The look of the world (BL-102): bright, stylised daylight. Drawing only; nothing here touches the sim or a map box. Every number of
 // the requirement lives in `LOOK`, except the colour tokens of the soldiers and guns (NEUTRAL_TOKENS, GUN_TOKENS, VIEW_TOKENS) and the
-// numbers inside the shader strings below (the surface detail and the sky). No image or texture file exists: colours, sky, noise,
-// edge wear and floor joints are numbers and shader code (BL-13, BL-14).
+// numbers inside the shader strings below (the surface detail and the sky). The look is procedural: colours, sky, noise, edge wear and
+// floor joints are numbers and shader code (BL-13, BL-14). One exception: when the 15 image files of BL-105 are loaded, world.ts draws
+// the fine detail of concrete, container, metal, wood and the ground from them; this procedural look is the fallback and is unchanged.
 import * as THREE from 'three'
 import type { MapData } from '../map/map'
 
@@ -21,7 +22,8 @@ export const LOOK = {
   sky: { radius: 280, widthSegments: 32, heightSegments: 16, top: 0x2f86d6, horizon: 0xcfeaf8, ground: 0xb8c6c8, glow: 0xfff3d0 },
   /** The fog colour equals the sky's horizon colour, so far walls fade into the horizon band. */
   fog: { color: 0xcfeaf8, near: 60, far: 180 },
-  shadow: { mapSize: 2048, near: 20, far: 260, bias: -0.0004, normalBias: 0.04, margin: 2 },
+  /** `radius` is the PCF blur radius (owner direction 2026-12-09; three.js's default is 1). */
+  shadow: { mapSize: 2048, near: 20, far: 260, bias: -0.0004, normalBias: 0.04, radius: 2.5, margin: 2 },
 }
 
 /** `hash(i) = frac(sin(i * 12.9898 + 4.1) * 43758.5453)`: the per-box colour pick, stable between builds. */

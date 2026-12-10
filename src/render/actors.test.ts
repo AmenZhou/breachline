@@ -5,19 +5,30 @@ import { saltworks } from '../map/saltworks'
 import { createBotBrains, spawnBots } from '../sim/bots'
 import { createActor, createState } from '../sim/state'
 import { BODY, DEATH, GUNS, ticks } from '../sim/tuning'
-import { actorPose, createActorViews, NEUTRAL_TOKENS, TEAM_TOKENS } from './actors'
+import { cie76Hex } from '../testing/colour'
+import { actorPose, createActorViews, GUN_MOUNT, NEUTRAL_TOKENS, TEAM_TOKENS } from './actors'
 import { triangles } from './geo'
-import { type GunClass, GUN_TOKENS, gunClassOf } from './guns'
+import { type GunClass, GUN_TOKENS, gunClassOf, gunGeometry, silhouette } from './guns'
+import { cap, finish } from './kit'
+import { CAMO_TOKENS, MK } from './surface'
+import { stubDetail } from '../testing/scenes'
+import type { FigureDetail } from './world'
 
+type Level = 'near' | 'far'
 const PART_NAMES = ['body', 'armL', 'armR', 'thighL', 'thighR', 'shinL', 'shinR', 'gun']
 const GUN_OF: Record<GunClass, string> = { rifle: 'kestrel', smg: 'hornet', shotgun: 'breaker12', marksman: 'harrier', sniper: 'longwatch', lmg: 'gannet', launcher: 'petrel', pistol: 'p10' }
+/** The class caps of the gun mesh: the upper ends of the near and far rows of the table of BL-99. */
+const NEAR_GUN_CAP: Record<GunClass, number> = { pistol: 700, smg: 1800, rifle: 2800, shotgun: 1600, marksman: 2600, sniper: 2400, lmg: 2700, launcher: 1600 }
+const FAR_GUN_CAP: Record<GunClass, number> = { pistol: 200, smg: 450, rifle: 500, shotgun: 450, marksman: 500, sniper: 500, lmg: 500, launcher: 300 }
 const EPS = 1e-6 // float32 vertices
+const abs = Math.abs
+const material = (m: THREE.Mesh) => m.material as THREE.MeshStandardMaterial
 
-function setup() {
+/** A saltworks state with its bots; the player stands 5 m (near) or 20 m (far) from the first bot, which is the one the tests read. */
+function setup(level: Level = 'near', detail: FigureDetail | null = null) {
   const state = createState(saltworks, { mode: 'tdm', difficulty: 'regular', seed: 1 })
   spawnBots(state, createBotBrains(1), saltworks)
-  const views = createActorViews()
-  views.update(state)
+  const views = createActorViews(null, detail)
   const roots = views.group.children as THREE.Group[]
   const root = (id: number) => roots.find((r) => r.userData.actorId === id)!
   const part = (id: number, name: string) => root(id).getObjectByName(name) as THREE.Mesh
@@ -26,15 +37,24 @@ function setup() {
     root(id).traverse((o) => ((o as THREE.Mesh).isMesh ? out.push(o as THREE.Mesh) : 0))
     return out
   }
+  const bot = state.bots[0]!
   const feet = (id: number) => new THREE.Vector3(...state.bots.find((b) => b.id === id)!.pos)
+  /** Puts the player `d` m from a bot (default 5 m near, 20 m far) and updates the views. */
+  const place = (b = bot, d = level === 'near' ? 5 : 20) => {
+    state.player.pos = [b.pos[0] + d, b.pos[1], b.pos[2]]
+  }
+  place()
+  views.update(state)
+  expect(meshes(bot.id).every((m) => m.userData.lod === level), `the figure is at the ${level} level`).toBe(true)
   /** World vertices of the named parts relative to the figure's feet; `only` picks vertex indices per part. */
   const verts = (id: number, names: string[], only?: (name: string, geo: THREE.BufferGeometry) => number[]): THREE.Vector3[] => {
     root(id).updateMatrixWorld(true)
     const out: THREE.Vector3[] = []
+    const f = feet(id)
     for (const n of names) {
       const m = part(id, n)
       const p = m.geometry.getAttribute('position')
-      for (const i of only ? only(n, m.geometry) : Array.from({ length: p.count }, (_, k) => k)) out.push(new THREE.Vector3().fromBufferAttribute(p, i).applyMatrix4(m.matrixWorld).sub(feet(id)))
+      for (const i of only ? only(n, m.geometry) : Array.from({ length: p.count }, (_, k) => k)) out.push(new THREE.Vector3().fromBufferAttribute(p, i).applyMatrix4(m.matrixWorld).sub(f))
     }
     return out
   }
@@ -43,16 +63,55 @@ function setup() {
     const c = new THREE.Color(hex)
     const a = geo.getAttribute('color')
     const out: number[] = []
-    for (let i = 0; i < a.count; i++) if (Math.abs(a.getX(i) - c.r) < 1e-4 && Math.abs(a.getY(i) - c.g) < 1e-4 && Math.abs(a.getZ(i) - c.b) < 1e-4) out.push(i)
+    for (let i = 0; i < a.count; i++) if (abs(a.getX(i) - c.r) < 1e-4 && abs(a.getY(i) - c.g) < 1e-4 && abs(a.getZ(i) - c.b) < 1e-4) out.push(i)
     return out
   }
+  /** Indices of the vertices of a geometry of a material kind. */
+  const kind = (geo: THREE.BufferGeometry, mk: number): number[] => {
+    const a = geo.getAttribute('mk')
+    return Array.from({ length: a.count }, (_, i) => i).filter((i) => a.getX(i) === mk)
+  }
   const bounds = (vs: THREE.Vector3[]) => new THREE.Box3().setFromPoints(vs)
-  return { state, views, roots, root, part, meshes, verts, token, bounds, bot: state.bots[0]! }
+  return { state, views, roots, root, part, meshes, verts, token, kind, bounds, bot, place }
 }
-const material = (m: THREE.Mesh) => m.material as THREE.MeshLambertMaterial
-const abs = Math.abs
 
-describe('humanoid figures v2 (BL-98, BL-88, BL-31, BL-40)', () => {
+/** A line that runs at the near level, and again at the far level when BL-103 asks for it. */
+function both(title: string, fn: (level: Level) => void, farToo = true): void {
+  it(title, () => fn('near'))
+  if (farToo) it(`${title} [far level, BL-103]`, () => fn('far'))
+}
+
+/** The team-mark area of BL-98 "Team colour": triangles of the team token that face away from the figure (arm cap discs excluded). */
+function markArea(g: THREE.BufferGeometry, hex: number, axis?: THREE.Vector3, only?: (c: THREE.Vector3) => boolean): number {
+  const p = g.getAttribute('position')
+  const col = new THREE.Color(hex)
+  const c = g.getAttribute('color')
+  const is = (i: number) => abs(c.getX(i) - col.r) < 1e-4 && abs(c.getY(i) - col.g) < 1e-4 && abs(c.getZ(i) - col.b) < 1e-4
+  let area = 0
+  const [a, b, d] = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()]
+  for (let t = 0; t < p.count; t += 3) {
+    if (!(is(t) && is(t + 1) && is(t + 2))) continue
+    a.fromBufferAttribute(p, t)
+    b.fromBufferAttribute(p, t + 1)
+    d.fromBufferAttribute(p, t + 2)
+    const n = new THREE.Vector3().crossVectors(b.clone().sub(a), d.clone().sub(a))
+    const ar = n.length() / 2
+    if (ar < 1e-12) continue
+    n.normalize()
+    const cen = a.clone().add(b).add(d).divideScalar(3)
+    if (only && !only(cen)) continue
+    if (!axis) {
+      if (n.dot(new THREE.Vector3(cen.x, 0, cen.z)) > 0) area += ar
+    } else {
+      const ax = axis.clone().normalize()
+      if ((Math.acos(Math.min(1, abs(n.dot(ax)))) * 180) / Math.PI < 30) continue // a cap disc
+      if (n.dot(cen.clone().sub(ax.clone().multiplyScalar(cen.dot(ax)))) > 0) area += ar
+    }
+  }
+  return area
+}
+
+describe('humanoid figures v3: real soldiers (BL-98, BL-88, BL-31, BL-40)', () => {
   it('the figure is 8 meshes named body, armL, armR, thighL, thighR, shinL, shinR and gun', () => {
     const { bot, meshes } = setup()
     expect(
@@ -63,11 +122,13 @@ describe('humanoid figures v2 (BL-98, BL-88, BL-31, BL-40)', () => {
     expect(meshes(bot.id)).toHaveLength(8)
   })
 
-  it("each figure has exactly one material, vertexColors true, shared by all 8 meshes; two figures do not share a material; setting one figure's death fade leaves the other at opacity 1", () => {
+  it('each figure has exactly one material, a MeshStandardMaterial with vertexColors true, shared by all 8 meshes; two figures do not share a material; setting one figure\'s death fade leaves the other at opacity 1', () => {
     const { state, views, bot, meshes } = setup()
     const other = state.bots[1]!
+    views.update(state)
     const mats = new Set(meshes(bot.id).map(material))
     expect(mats.size).toBe(1)
+    expect([...mats][0]!).toBeInstanceOf(THREE.MeshStandardMaterial)
     expect([...mats][0]!.vertexColors).toBe(true)
     expect(material(meshes(other.id)[0]!)).not.toBe(material(meshes(bot.id)[0]!))
     bot.alive = false
@@ -98,45 +159,50 @@ describe('humanoid figures v2 (BL-98, BL-88, BL-31, BL-40)', () => {
     state.tick += ticks(0.1)
     views.update(state)
     expect(m.version, 'once, not every frame').toBe(v1)
-    state.tick -= ticks(0.1)
     expect(root(bot.id).visible).toBe(true)
     state.tick += ticks(0.25)
     views.update(state)
     expect(root(bot.id).visible).toBe(false)
   })
 
-  it('a figure is at most 900 triangles with its gun (every gun class), and per mesh at most 360 body, 56 arm, 36 thigh, 64 shin, 200 gun', () => {
-    const { state, bot, views, meshes, part } = setup()
-    const cap: Record<string, number> = { body: 360, armL: 56, armR: 56, thighL: 36, thighR: 36, shinL: 64, shinR: 64, gun: 200 }
-    for (const gun of Object.values(GUN_OF)) {
-      bot.weapon = gun
+  it('the near figure has 12,000 to 16,000 triangles with the rifle and at most 16,000 with every gun class, and per mesh at most 6,500 body, 1,600 an arm, 700 a thigh, 1,300 a shin and 2,800 the gun', () => {
+    // near level: the figure stands within 10 m of the player; the gun is held to the class cap of its row in BL-99 (the upper end of the near range, at most 2,800)
+    const { state, bot, views, part, meshes } = setup()
+    const cap: Record<string, number> = { body: 6500, armL: 1600, armR: 1600, thighL: 700, thighR: 700, shinL: 1300, shinR: 1300 }
+    for (const cls of Object.keys(GUN_OF) as GunClass[]) {
+      bot.weapon = GUN_OF[cls]
       views.update(state)
-      let total = 0
-      for (const m of meshes(bot.id)) {
-        const t = triangles(m.geometry)
-        expect(t, `${gun} ${m.name}`).toBeLessThanOrEqual(cap[m.name]!)
-        total += t
+      for (const [n, c] of Object.entries(cap)) expect(triangles(part(bot.id, n).geometry), `${cls} ${n}`).toBeLessThanOrEqual(c)
+      expect(triangles(part(bot.id, 'gun').geometry), `${cls} gun`).toBeLessThanOrEqual(Math.min(2800, NEAR_GUN_CAP[cls]))
+      const total = meshes(bot.id).reduce((t, m) => t + triangles(m.geometry), 0)
+      expect(total, `${cls} total`).toBeLessThanOrEqual(16000)
+      if (cls === 'rifle') {
+        expect(total, 'rifle total').toBeGreaterThanOrEqual(12000)
+        expect(total, 'rifle total').toBeLessThanOrEqual(16000)
       }
-      expect(total, gun).toBeLessThanOrEqual(900)
     }
-    expect(triangles(part(bot.id, 'body').geometry)).toBeGreaterThan(0)
   })
 
-  it('body, arm, thigh and shin geometry is built once per team: two figures of the same team have the same geometry objects for body, arms, thighs and shins, and for the gun of the same class; left and right parts are separate cached geometries (mirrored by building the vertices, never by a negative scale), so the comparison is left with left and right with right', () => {
-    const { state, part, meshes } = setup()
-    for (const team of ['A', 'B'] as const) {
-      const [a, b] = state.bots.filter((x) => x.team === team)
-      expect(a && b).toBeTruthy()
-      for (const n of ['body', 'armL', 'armR', 'thighL', 'thighR', 'shinL', 'shinR']) expect(part(a!.id, n).geometry, `${team} ${n}`).toBe(part(b!.id, n).geometry)
-      if (a!.weapon === b!.weapon) expect(part(a!.id, 'gun').geometry).toBe(part(b!.id, 'gun').geometry)
-      expect(part(a!.id, 'armL').geometry).not.toBe(part(a!.id, 'armR').geometry)
-      expect(part(a!.id, 'thighL').geometry).not.toBe(part(a!.id, 'thighR').geometry)
-      expect(part(a!.id, 'shinL').geometry).not.toBe(part(a!.id, 'shinR').geometry)
-      for (const m of meshes(a!.id)) expect([m.scale.x, m.scale.y, m.scale.z], m.name).toEqual([1, 1, 1]) // never mirrored by a negative scale
+  it('body, arm, thigh and shin geometry is built once per team and level of detail (BL-103): two figures of the same team and level have the same geometry objects for body, arms, thighs and shins, and for the gun of the same class and level; left and right parts are separate cached geometries (mirrored by building the vertices, never by a negative scale), so the comparison is left with left and right with right', () => {
+    const { state, part, meshes, views, place } = setup()
+    for (const level of ['near', 'far'] as const) {
+      for (const team of ['A', 'B'] as const) {
+        const [a, b] = state.bots.filter((x) => x.team === team)
+        expect(a && b).toBeTruthy()
+        // one player position serves one figure at a time: the second figure stands where the first one does
+        place(a!, level === 'near' ? 5 : 20)
+        b!.pos = [...a!.pos]
+        views.update(state)
+        for (const n of ['body', 'armL', 'armR', 'thighL', 'thighR', 'shinL', 'shinR']) expect(part(a!.id, n).geometry, `${team} ${level} ${n}`).toBe(part(b!.id, n).geometry)
+        b!.weapon = a!.weapon
+        views.update(state)
+        expect(part(a!.id, 'gun').geometry).toBe(part(b!.id, 'gun').geometry)
+        expect(part(a!.id, 'armL').geometry).not.toBe(part(a!.id, 'armR').geometry)
+        expect(part(a!.id, 'thighL').geometry).not.toBe(part(a!.id, 'thighR').geometry)
+        expect(part(a!.id, 'shinL').geometry).not.toBe(part(a!.id, 'shinR').geometry)
+        for (const m of meshes(a!.id)) expect([m.scale.x, m.scale.y, m.scale.z], m.name).toEqual([1, 1, 1]) // never mirrored by a negative scale
+      }
     }
-    const a = state.bots.find((x) => x.team === 'A')!
-    const b = state.bots.find((x) => x.team === 'B')!
-    expect(part(a.id, 'body').geometry).not.toBe(part(b.id, 'body').geometry) // the vest carries the team colour
   })
 
   it('twelve figures add at most 96 meshes and 96 draw objects; on Longshore 15 figures add at most 120', () => {
@@ -163,8 +229,8 @@ describe('humanoid figures v2 (BL-98, BL-88, BL-31, BL-40)', () => {
     expect(fifteen.draws).toBeLessThanOrEqual(120)
   })
 
-  it("a standing figure's `body`, thighs and shins lie inside 0.6 x 1.8 x 0.6 at yaw 0 (the arms are not in the box clause: they lie within |x| at most 0.30 and |z| at most 0.35, so the gloves may pass the box face by up to 0.05 m at the gun), every vertex of `body` and the arms is within 0.35 m horizontally of the vertical centre line at yaw 45 degrees, no vertex of any mesh is below y -0.01, thigh and shin vertices are at y 0.90 or lower and belt and vest vertices at y 0.90 or higher (BL-88's limb-zone line, kept), the arms lie within |x| at most 0.30 and |z| at most 0.35, the vest and sleeves are at most 0.42 m wide, the vertices with the helmet colour token lie at y 1.47 to 1.80 (the neck included) and the helmet shell (those at y 1.55 or higher) reaches y 1.80 within 0.02, the gloves lie within |z| at most 0.34, and the backpack (gear-colour vertices behind the centre line) ends at z +0.26 or less", () => {
-    const { state, bot, views, verts, part, token, bounds } = setup()
+  both('a standing figure\'s body, thighs and shins lie inside 0.6 x 1.8 x 0.6 at yaw 0, every vertex of body is within 0.35 m horizontally of the centre line at yaw 45 degrees and the arms within 0.55 m, no vertex of any mesh is below y -0.01, thigh and shin vertices are at y 0.90 or lower, the carrier and the belt at y 0.90 or higher, the arms lie within |x| 0.30 and |z| 0.55, the shoulder width is at most 0.44 m (the x extent of the coyote-coloured and camo-kind vertices of `body` above y 1.30 together with the vertices of both arms above y 1.30), the highest vertex of the helmet is at y 1.796 to 1.800, the gloves lie within |z| 0.52, the hydration pack ends at z +0.26 or less and the butt pack at z +0.15 or less', (level) => {
+    const { state, bot, views, verts, part, token, kind, bounds } = setup(level)
     bot.yaw = 0
     views.update(state)
     const b = bounds(verts(bot.id, ['body', 'thighL', 'thighR', 'shinL', 'shinR']))
@@ -175,35 +241,40 @@ describe('humanoid figures v2 (BL-98, BL-88, BL-31, BL-40)', () => {
     expect(b.max.y).toBeLessThanOrEqual(1.8 + EPS)
     const arms = bounds(verts(bot.id, ['armL', 'armR']))
     expect(Math.max(abs(arms.min.x), abs(arms.max.x))).toBeLessThanOrEqual(0.3)
-    expect(Math.max(abs(arms.min.z), abs(arms.max.z))).toBeLessThanOrEqual(0.35)
+    expect(Math.max(abs(arms.min.z), abs(arms.max.z))).toBeLessThanOrEqual(0.55)
     expect(bounds(verts(bot.id, PART_NAMES)).min.y).toBeGreaterThanOrEqual(-0.01)
-    // limb zone line
     for (const v of verts(bot.id, ['thighL', 'thighR', 'shinL', 'shinR'])) expect(v.y).toBeLessThanOrEqual(0.9 + EPS)
-    const gearOrTeam = (_n: string, g: THREE.BufferGeometry) => [...token(g, NEUTRAL_TOKENS.gear), ...token(g, TEAM_TOKENS.A), ...token(g, TEAM_TOKENS.B)]
-    for (const v of verts(bot.id, ['body'], gearOrTeam)) expect(v.y).toBeGreaterThanOrEqual(0.9 - EPS)
-    // vest and sleeves at most 0.42 m wide
-    const team = (_n: string, g: THREE.BufferGeometry) => token(g, TEAM_TOKENS[bot.team])
-    const w = bounds(verts(bot.id, ['body', 'armL', 'armR'], team))
-    expect(w.max.x - w.min.x).toBeLessThanOrEqual(0.42 + EPS)
-    // helmet token: y 1.47 to 1.80, the shell reaches 1.80
-    const helmet = verts(bot.id, ['body'], (_n, g) => token(g, NEUTRAL_TOKENS.helmet))
-    expect(Math.min(...helmet.map((v) => v.y))).toBeGreaterThanOrEqual(1.47 - EPS)
-    expect(Math.max(...helmet.map((v) => v.y))).toBeLessThanOrEqual(1.8 + EPS)
-    expect(Math.max(...helmet.filter((v) => v.y >= 1.55).map((v) => v.y))).toBeGreaterThanOrEqual(1.78)
-    // gloves and backpack
-    for (const v of verts(bot.id, ['armL', 'armR'], (_n, g) => token(g, NEUTRAL_TOKENS.gloves))) expect(abs(v.z)).toBeLessThanOrEqual(0.34)
-    const behind = verts(bot.id, ['body'], (_n, g) => token(g, NEUTRAL_TOKENS.gear)).filter((v) => v.z > 0)
-    expect(behind.length).toBeGreaterThan(0)
-    expect(Math.max(...behind.map((v) => v.z))).toBeLessThanOrEqual(0.26 + EPS)
-    // yaw 45: every body and arm vertex within 0.35 m horizontally of the centre line
+    const carrierOrBelt = (_n: string, g: THREE.BufferGeometry) => {
+      const web = new Set(kind(g, MK.web))
+      return [...token(g, NEUTRAL_TOKENS.coyote), ...token(g, NEUTRAL_TOKENS.black).filter((i) => web.has(i))]
+    }
+    for (const v of verts(bot.id, ['body'], carrierOrBelt)) expect(v.y).toBeGreaterThanOrEqual(0.9 - EPS)
+    // the shoulder width: coyote and camo-kind vertices of body above y 1.30 together with the vertices of both arms above y 1.30
+    const wide = [
+      ...verts(bot.id, ['body'], (_n, g) => [...new Set([...kind(g, MK.camo), ...token(g, NEUTRAL_TOKENS.coyote)])]),
+      ...verts(bot.id, ['armL', 'armR']),
+    ].filter((v) => v.y > 1.3)
+    const xs = wide.map((v) => v.x)
+    expect(Math.max(...xs) - Math.min(...xs)).toBeLessThanOrEqual(0.44)
+    // the helmet is the camo-kind vertices of body above y 1.55
+    const helmet = verts(bot.id, ['body'], (_n, g) => kind(g, MK.camo)).filter((v) => v.y > 1.55)
+    expect(Math.max(...helmet.map((v) => v.y))).toBeGreaterThanOrEqual(1.796)
+    expect(Math.max(...helmet.map((v) => v.y))).toBeLessThanOrEqual(1.8)
+    for (const v of verts(bot.id, ['armL', 'armR'], (_n, g) => token(g, NEUTRAL_TOKENS.gloves))) expect(abs(v.z)).toBeLessThanOrEqual(0.52)
+    const pack = verts(bot.id, ['body'], (_n, g) => token(g, NEUTRAL_TOKENS.coyote)).filter((v) => v.z > 0)
+    expect(Math.max(...pack.map((v) => v.z))).toBeLessThanOrEqual(0.26 + EPS)
+    const butt = pack.filter((v) => v.y < 1.02) // below the plate bags, which start at y 1.03
+    expect(Math.max(...butt.map((v) => v.z))).toBeLessThanOrEqual(0.15 + EPS)
+    // yaw 45: every body vertex within 0.35 m horizontally of the centre line, the arms within 0.55 m
     bot.yaw = Math.PI / 4
     views.update(state)
-    for (const v of verts(bot.id, ['body', 'armL', 'armR'])) expect(Math.hypot(v.x, v.z)).toBeLessThanOrEqual(0.35)
+    for (const v of verts(bot.id, ['body'])) expect(Math.hypot(v.x, v.z)).toBeLessThanOrEqual(0.35)
+    for (const v of verts(bot.id, ['armL', 'armR'])) expect(Math.hypot(v.x, v.z)).toBeLessThanOrEqual(0.55)
     expect(part(bot.id, 'gun')).toBeDefined()
   })
 
-  it('standing, the sole of each shin is at y 0 within 0.01 m, the knee pivot is 0.44 m below the hip pivot, the thigh is 0.44 m and the shin 0.46 m long within 0.02 m', () => {
-    const { state, bot, views, root, verts, bounds } = setup()
+  both('standing, the sole of each shin is at y 0 within 0.01 m, the knee pivot is 0.44 m below the hip pivot, the thigh is 0.44 m and the shin 0.46 m long within 0.02 m', (level) => {
+    const { state, bot, views, root, verts, bounds } = setup(level)
     bot.yaw = 0
     views.update(state)
     const r = root(bot.id)
@@ -213,20 +284,18 @@ describe('humanoid figures v2 (BL-98, BL-88, BL-31, BL-40)', () => {
       const knee = r.getObjectByName(`knee${side}`)!.getWorldPosition(new THREE.Vector3())
       expect(hip.y - knee.y).toBeCloseTo(0.44, 2)
       const shin = verts(bot.id, [`shin${side}`])
-      expect(Math.min(...shin.map((v) => v.y))).toBeCloseTo(0, 2)
       expect(abs(Math.min(...shin.map((v) => v.y)))).toBeLessThanOrEqual(0.01)
       const thighY = bounds(verts(bot.id, [`thigh${side}`]))
       expect(thighY.max.y - thighY.min.y).toBeGreaterThanOrEqual(0.42)
       expect(thighY.max.y - thighY.min.y).toBeLessThanOrEqual(0.46)
-      expect(shin.length).toBeGreaterThan(0)
     }
     const shinBox = bounds(verts(bot.id, ['shinL']))
     expect(shinBox.max.y - shinBox.min.y).toBeGreaterThanOrEqual(0.44)
     expect(shinBox.max.y - shinBox.min.y).toBeLessThanOrEqual(0.48)
   })
 
-  it('a crouching figure is 1.2 m tall (the highest vertex of all 8 meshes is at y 1.17 to 1.23; boot vertices below the floor are not counted)', () => {
-    const { state, bot, views, verts, bounds } = setup()
+  both('a crouching figure is 1.2 m tall (the highest vertex of all 8 meshes is at y 1.17 to 1.23; boot vertices below the floor are not counted)', (level) => {
+    const { state, bot, views, verts, bounds } = setup(level)
     bot.yaw = 0
     bot.stance = 'crouch'
     views.update(state)
@@ -236,15 +305,15 @@ describe('humanoid figures v2 (BL-98, BL-88, BL-31, BL-40)', () => {
     expect(BODY.crouchHeight).toBe(1.2)
   })
 
-  it('a crouching figure keeps full-length legs: scale of every thigh and shin mesh and pivot is 1 in all axes', () => {
-    const { state, bot, views, root } = setup()
+  both('a crouching figure keeps full-length legs: scale of every thigh and shin mesh and pivot is 1 in all axes', (level) => {
+    const { state, bot, views, root } = setup(level)
     bot.stance = 'crouch'
     views.update(state)
     for (const n of ['thighL', 'thighR', 'shinL', 'shinR', 'hipL', 'hipR', 'kneeL', 'kneeR']) expect(root(bot.id).getObjectByName(n)!.scale.toArray(), n).toEqual([1, 1, 1])
   })
 
-  it("a crouching figure's knee is bent 120 degrees within 5 degrees (the angle between the hip-to-knee and knee-to-ankle directions, read from the world matrices of the hip and knee pivots: thigh 62 degrees forward plus shin 58 degrees back; the knee-to-ankle direction is the knee pivot's local -y axis in world space), its hip pivot is at y 0.45 within 0.02, and its knee pivot is inside the hit box with at least 0.08 m margin to the box face at z -0.30", () => {
-    const { state, bot, views, root } = setup()
+  both('a crouching figure\'s knee is bent 120 degrees within 5 degrees (the angle between the hip-to-knee and knee-to-ankle directions, read from the world matrices of the hip and knee pivots: thigh 62 degrees forward plus shin 58 degrees back; the knee-to-ankle direction is the knee pivot\'s local -y axis in world space), its hip pivot is at y 0.45 within 0.02, and its knee pivot is inside the hit box with at least 0.08 m margin to the box face at z -0.30', (level) => {
+    const { state, bot, views, root } = setup(level)
     bot.yaw = 0
     bot.stance = 'crouch'
     views.update(state)
@@ -261,7 +330,6 @@ describe('humanoid figures v2 (BL-98, BL-88, BL-31, BL-40)', () => {
       const angle = (Math.acos(thigh.dot(shin)) * 180) / Math.PI
       expect(angle).toBeGreaterThan(115)
       expect(angle).toBeLessThan(125)
-      expect(hip.y - feet.y).toBeCloseTo(0.45, 1)
       expect(abs(hip.y - feet.y - 0.45)).toBeLessThanOrEqual(0.02)
       const k = knee.clone().sub(feet)
       expect(k.z).toBeGreaterThanOrEqual(-0.3 + 0.08)
@@ -269,8 +337,8 @@ describe('humanoid figures v2 (BL-98, BL-88, BL-31, BL-40)', () => {
     }
   })
 
-  it("a crouching figure's thighs and shins lie inside |x| and |z| at most 0.30 (the boot toe counts)", () => {
-    const { state, bot, views, verts, bounds } = setup()
+  both('a crouching figure\'s thighs and shins lie inside |x| and |z| at most 0.30 (the boot toe counts)', (level) => {
+    const { state, bot, views, verts, bounds } = setup(level)
     bot.yaw = 0
     bot.stance = 'crouch'
     views.update(state)
@@ -278,8 +346,8 @@ describe('humanoid figures v2 (BL-98, BL-88, BL-31, BL-40)', () => {
     for (const v of [b.min.x, b.max.x, b.min.z, b.max.z]) expect(abs(v)).toBeLessThanOrEqual(0.3 + EPS)
   })
 
-  it("a crouching figure's body vertices lie within |x| at most 0.30 and |z| at most 0.42, the upper body is moved back (+z) by the hunch 0.07 as in the code today (the lean carries the helmet and the backpack past the box face; drawing only, the hit box is unchanged)", () => {
-    const { state, bot, views, verts, bounds, root } = setup()
+  both('a crouching figure\'s body vertices lie within |x| at most 0.30 and |z| at most 0.42, the upper body is moved back (+z) by the hunch 0.07 as in the code today (the lean carries the helmet and the backpack past the box face; drawing only, the hit box is unchanged)', (level) => {
+    const { state, bot, views, verts, bounds, root } = setup(level)
     bot.yaw = 0
     bot.stance = 'crouch'
     views.update(state)
@@ -289,8 +357,8 @@ describe('humanoid figures v2 (BL-98, BL-88, BL-31, BL-40)', () => {
     expect(root(bot.id).getObjectByName('upper')!.position.z).toBeCloseTo(0.07, 9)
   })
 
-  it("in the crouch no vertex of body, the arms, the thighs or the gun is below y -0.01, and the shins' boot part is below the floor by at most 0.18 m (toe down; the cost of the 8-mesh choice, judged at PLAYTEST)", () => {
-    const { state, bot, views, verts, bounds } = setup()
+  both('in the crouch no vertex of body, the arms, the thighs or the gun is below y -0.01, and the shins\' boot part is below the floor by at most 0.18 m (toe down; the cost of the 8-mesh choice, judged at PLAYTEST)', (level) => {
+    const { state, bot, views, verts, bounds } = setup(level)
     bot.yaw = 0
     bot.stance = 'crouch'
     views.update(state)
@@ -298,8 +366,8 @@ describe('humanoid figures v2 (BL-98, BL-88, BL-31, BL-40)', () => {
     expect(bounds(verts(bot.id, ['shinL', 'shinR'])).min.y).toBeGreaterThanOrEqual(-0.18 - EPS)
   })
 
-  it('a crouching figure leans forward: the body\'s helmet is in front of (lower z than) its pelvis', () => {
-    const { state, bot, views, verts, token, part } = setup()
+  both('a crouching figure leans forward: the body\'s helmet is in front of (lower z than) its pelvis', (level) => {
+    const { state, bot, views, verts, kind, part } = setup(level)
     bot.yaw = 0
     bot.stance = 'crouch'
     views.update(state)
@@ -307,15 +375,26 @@ describe('humanoid figures v2 (BL-98, BL-88, BL-31, BL-40)', () => {
     const geo = part(bot.id, 'body').geometry
     const p = geo.getAttribute('position')
     const band = Array.from({ length: p.count }, (_, i) => i).filter((i) => p.getY(i) >= 0.9 - EPS && p.getY(i) <= 1.04 + EPS && p.getZ(i) < 0.12)
-    const helmet = verts(bot.id, ['body'], (_n, g) => token(g, NEUTRAL_TOKENS.helmet))
+    const helmet = verts(bot.id, ['body'], (_n, g) => kind(g, MK.camo).filter((i) => g.getAttribute('position').getY(i) > 1.55))
     const pelvis = verts(bot.id, ['body'], () => band)
     const mid = (vs: THREE.Vector3[]) => (Math.max(...vs.map((v) => v.z)) + Math.min(...vs.map((v) => v.z))) / 2
     expect(band.length).toBeGreaterThan(0)
     expect(mid(helmet)).toBeLessThan(mid(pelvis))
   })
 
-  it('a walking figure\'s thighs swing +-0.61 rad in opposite phase, the back-swinging knee bends between 0 and 0.70 rad and reaches at least 0.6 rad at some phase, the forward knee bends between 0.09 and 0.26 rad, no knee bend is below 0, no vertex of `body`, the arms, the thighs or the gun is below y -0.01 and the boot vertices of the shins (the boot-colour vertices) are not below y -0.05 (the rigid boot\'s toe in the stance phase), and the shoulder pivots do not swing (only sway); the test samples 64 phases per cycle and checks the thigh and knee formula (s = sin(2 pi phase), knee 0.09 + 0.17 s forward, 0.70 (-s) back)', () => {
-    const { state, bot, views, root, verts, token } = setup()
+  both('a crouching figure\'s arms and gloves lie within |x| at most 0.30 and |z| at most 0.45, and no vertex of them is below y -0.01', (level) => {
+    const { state, bot, views, verts, bounds } = setup(level)
+    bot.yaw = 0
+    bot.stance = 'crouch'
+    views.update(state)
+    const b = bounds(verts(bot.id, ['armL', 'armR']))
+    expect(Math.max(abs(b.min.x), abs(b.max.x))).toBeLessThanOrEqual(0.3)
+    expect(Math.max(abs(b.min.z), abs(b.max.z))).toBeLessThanOrEqual(0.45)
+    expect(b.min.y).toBeGreaterThanOrEqual(-0.01)
+  })
+
+  both('a walking figure\'s thighs swing +-0.61 rad in opposite phase, the back-swinging knee bends between 0 and 0.70 rad and reaches at least 0.6 rad at some phase, the forward knee bends between 0.09 and 0.26 rad, no knee bend is below 0, no vertex of `body`, the arms, the thighs or the gun is below y -0.01 and the boot-token and sole-token vertices of the shins are not below y -0.05 (the rigid boot\'s toe in the stance phase), and the shoulder pivots do not swing (only sway); the test samples 64 phases per cycle and checks the thigh and knee formula (s = sin(2 pi phase), knee 0.09 + 0.17 s forward, 0.70 (-s) back)', (level) => {
+    const { state, bot, views, root, verts, token, bounds } = setup(level)
     bot.yaw = 0
     bot.vel = [1.5, 0, 0] // one cycle per second
     let maxBack = 0
@@ -335,17 +414,17 @@ describe('humanoid figures v2 (BL-98, BL-88, BL-31, BL-40)', () => {
           expect(bend).toBeLessThanOrEqual(0.26 + 1e-9)
         } else {
           expect(bend).toBeLessThanOrEqual(0.7 + 1e-9)
+          maxBack = Math.max(maxBack, bend)
         }
-        if (sd < 0) maxBack = Math.max(maxBack, bend)
       }
-      for (const v of verts(bot.id, ['body', 'armL', 'armR', 'thighL', 'thighR', 'gun'])) expect(v.y).toBeGreaterThanOrEqual(-0.01)
-      for (const v of verts(bot.id, ['shinL', 'shinR'], (_n, g) => token(g, NEUTRAL_TOKENS.boots))) expect(v.y).toBeGreaterThanOrEqual(-0.05)
+      expect(bounds(verts(bot.id, ['body', 'armL', 'armR', 'thighL', 'thighR', 'gun'])).min.y).toBeGreaterThanOrEqual(-0.01)
+      expect(bounds(verts(bot.id, ['shinL', 'shinR'], (_n, g) => [...token(g, NEUTRAL_TOKENS.boots), ...token(g, NEUTRAL_TOKENS.sole)])).min.y).toBeGreaterThanOrEqual(-0.05)
       for (const n of ['shoulderL', 'shoulderR']) expect(abs(rot(n))).toBeLessThanOrEqual(0.021)
     }
     expect(maxBack).toBeGreaterThanOrEqual(0.6)
   })
 
-  it("actorPose returns sprint when sprinting is true and speed is 0.5 m/s or more, walk when not sprinting, crouch for a crouching sprinter, dead for a dead one", () => {
+  it('actorPose returns sprint when sprinting is true and speed is 0.5 m/s or more, walk when not sprinting, crouch for a crouching sprinter, dead for a dead one', () => {
     const { bot } = setup()
     bot.vel = [0, 0, 6.5]
     bot.sprinting = true
@@ -365,8 +444,8 @@ describe('humanoid figures v2 (BL-98, BL-88, BL-31, BL-40)', () => {
     expect(actorPose(bot)).toBe('dead')
   })
 
-  it('a sprinting figure\'s thighs swing +-0.87 rad, a knee bends up to 1.22 rad, the body leans forward 0.17 rad within 0.02, using the sprint formula above at 64 phases per cycle, no vertex of `body`, the arms, the thighs or the gun is below y -0.01 and the shins\' boot-colour vertices are not below y -0.05, and `body` and the arms lie within |x| at most 0.30 and |z| at most 0.35 (the 0.17 rad lean carries the brim and the gloves past the face; drawing only; the legs may leave the box by the stride; the gun is excepted from the box, but its muzzle stays within z -0.80 in the sprint pose, BL-99)', () => {
-    const { state, bot, views, root, verts, token, bounds } = setup()
+  both('a sprinting figure\'s thighs swing +-0.87 rad, a knee bends up to 1.22 rad, the body leans forward 0.17 rad within 0.02, using the sprint formula above at 64 phases per cycle, no vertex of body, the arms, the thighs or the gun is below y -0.01 and the shins\' boot-token and sole-token vertices are not below y -0.05, body lies within |x| at most 0.30 and |z| at most 0.35, and the arms lie within |x| at most 0.30 and |z| at most 0.57', (level) => {
+    const { state, bot, views, root, verts, token, bounds } = setup(level)
     bot.yaw = 0
     bot.vel = [1.5, 0, 0]
     bot.sprinting = true
@@ -388,11 +467,14 @@ describe('humanoid figures v2 (BL-98, BL-88, BL-31, BL-40)', () => {
         maxBend = Math.max(maxBend, bend)
         maxThigh = Math.max(maxThigh, abs(rot(`hip${side}`)))
       }
-      for (const v of verts(bot.id, ['body', 'armL', 'armR', 'thighL', 'thighR', 'gun'])) expect(v.y).toBeGreaterThanOrEqual(-0.01)
-      for (const v of verts(bot.id, ['shinL', 'shinR'], (_n, g) => token(g, NEUTRAL_TOKENS.boots))) expect(v.y).toBeGreaterThanOrEqual(-0.05)
-      const b = bounds(verts(bot.id, ['body', 'armL', 'armR']))
+      expect(bounds(verts(bot.id, ['body', 'armL', 'armR', 'thighL', 'thighR', 'gun'])).min.y).toBeGreaterThanOrEqual(-0.01)
+      expect(bounds(verts(bot.id, ['shinL', 'shinR'], (_n, g) => [...token(g, NEUTRAL_TOKENS.boots), ...token(g, NEUTRAL_TOKENS.sole)])).min.y).toBeGreaterThanOrEqual(-0.05)
+      const b = bounds(verts(bot.id, ['body']))
       expect(Math.max(abs(b.min.x), abs(b.max.x))).toBeLessThanOrEqual(0.3 + EPS)
       expect(Math.max(abs(b.min.z), abs(b.max.z))).toBeLessThanOrEqual(0.35 + EPS)
+      const a = bounds(verts(bot.id, ['armL', 'armR']))
+      expect(Math.max(abs(a.min.x), abs(a.max.x))).toBeLessThanOrEqual(0.3 + EPS)
+      expect(Math.max(abs(a.min.z), abs(a.max.z))).toBeLessThanOrEqual(0.57)
       expect(bounds(verts(bot.id, ['gun'])).min.z).toBeGreaterThanOrEqual(-0.8)
     }
     expect(maxBend).toBeGreaterThan(1.2)
@@ -469,55 +551,111 @@ describe('humanoid figures v2 (BL-98, BL-88, BL-31, BL-40)', () => {
     expect(run(0.2)).toBe(0)
   })
 
-  it('team colour is on the vest and both sleeves and on nothing else: for each team, every vertex of armL and armR that does not carry the glove token carries the team token, and the glove-token vertices have z within 0.15 m of the arm\'s minimum z, the vest vertices of body (collar and shoulder pads included) have it, and no vertex of the helmet, neck, belt, pelvis, pouches, backpack, thighs, shins or gun has it', () => {
-    const { state, views, part, token, verts, bounds } = setup()
+  both('team colour is on both upper arms, the chest and the back and on nothing else: for each team the vertices of armL and armR that carry the team token form a band at least 0.075 m long between 0.25 and 0.55 of the way from shoulder to elbow; body has team-token vertices forming a chest patch at least 0.18 x 0.12 m on the front (z less than 0, at y 1.26 to 1.40 within 0.03) and a back panel at least 0.21 x 0.135 m on the back (z greater than 0); the back panel\'s outermost z is the largest z of any body vertex in its x and y rectangle (nothing covers it); the team-mark area (the sum of the areas of the team-token triangles that face away from the figure, as "Team colour" defines it: body marks by the normal\'s positive horizontal dot product with the centroid minus (0, centroid.y, 0), arm marks by normals pointing away from the arm axis, cap discs within 30 degrees of the arm axis excluded) is between 0.10 and 0.22 m2; placement: every team-token vertex of `body` lies in the chest-patch box (x -0.14 to 0.14, y 1.23 to 1.43, z -0.22 to -0.13) or in the back-panel box (x -0.14 to 0.14, y 1.22 to 1.43, z 0.12 to 0.27; wide in z because the build puts the panel on the hydration pack or moves the pack, see "Team colour"), every team-token vertex of an arm lies in that arm\'s armband band (0.25 to 0.55 of the way from shoulder pivot to elbow-pad centre, within 0.08 m of that axis; the prototype\'s band radius is 0.06), and the other team\'s token is absent from the whole figure', (level) => {
+    const { state, views, part, token, verts, kind, place, root } = setup(level)
     expect(new Set(state.bots.map((b) => b.team)).size).toBe(2)
     for (const bot of [state.bots.find((b) => b.team === 'A')!, state.bots.find((b) => b.team === 'B')!]) {
+      place(bot)
       bot.yaw = 0
       views.update(state)
       const T = TEAM_TOKENS[bot.team]
       const other = TEAM_TOKENS[bot.team === 'A' ? 'B' : 'A']
+      // each arm: a band between 0.25 and 0.55 of the way from the shoulder pivot (the origin of the arm geometry) to the elbow-pad centre
       for (const n of ['armL', 'armR']) {
         const g = part(bot.id, n).geometry
-        const glove = new Set(token(g, NEUTRAL_TOKENS.gloves))
-        const team = new Set(token(g, T))
-        expect(glove.size, n).toBeGreaterThan(0)
-        const count = g.getAttribute('position').count
-        for (let i = 0; i < count; i++) expect(glove.has(i) || team.has(i), `${bot.team} ${n} vertex ${i}`).toBe(true)
-        const all = bounds(verts(bot.id, [n]))
-        for (const v of verts(bot.id, [n], () => [...glove])) expect(v.z - all.min.z).toBeLessThanOrEqual(0.15)
-      }
-      const body = part(bot.id, 'body').geometry
-      const vest = token(body, T)
-      expect(vest.length).toBeGreaterThan(0)
-      // the vest, collar, pads and plate span y 1.0 to 1.51; everything else with the team token would show above or below
-      const p = body.getAttribute('position')
-      // the vest, collar, pads and plate sit at y 1.0 to 1.51, z -0.125 to 0.14: the helmet, neck, belt, pelvis, pouches (z < -0.125) and backpack (z > 0.14) lie outside
-      for (const i of vest) {
-        expect(p.getY(i)).toBeGreaterThanOrEqual(1.0 - EPS)
-        expect(p.getY(i)).toBeLessThanOrEqual(1.51 + EPS)
-        expect(p.getZ(i)).toBeGreaterThanOrEqual(-0.125 - EPS)
-        expect(p.getZ(i)).toBeLessThanOrEqual(0.14 + EPS)
-      }
-      // collar, both shoulder pads and the back plate (boxes of actors.ts bodyGeometry): each of the 8 corners has a team-token vertex
-      const boxes: [string, number[]][] = [
-        ['collar', [-0.07, 0.07, 1.47, 1.51, -0.06, 0.06]],
-        ['left pad', [-0.17, -0.09, 1.46, 1.5, -0.07, 0.07]],
-        ['right pad', [0.09, 0.17, 1.46, 1.5, -0.07, 0.07]],
-        ['back plate', [-0.11, 0.11, 1.0, 1.46, 0.12, 0.14]],
-      ]
-      for (const [name, [x0, x1, y0, y1, z0, z1]] of boxes) {
-        for (const x of [x0!, x1!]) for (const y of [y0!, y1!]) for (const z of [z0!, z1!]) {
-          const hit = vest.some((i) => Math.abs(p.getX(i) - x) < EPS && Math.abs(p.getY(i) - y) < EPS && Math.abs(p.getZ(i) - z) < EPS)
-          expect(hit, `${bot.team} ${name} corner ${x} ${y} ${z} carries the team token`).toBe(true)
+        const p = g.getAttribute('position')
+        const pad = new THREE.Vector3()
+        const padIdx = token(g, NEUTRAL_TOKENS.ranger)
+        for (const i of padIdx) pad.add(new THREE.Vector3().fromBufferAttribute(p, i))
+        pad.divideScalar(padIdx.length)
+        const ts: number[] = []
+        for (const i of token(g, T)) {
+          const v = new THREE.Vector3().fromBufferAttribute(p, i)
+          const t = v.dot(pad) / pad.lengthSq()
+          ts.push(t)
+          expect(t, `${bot.team} ${n} band position`).toBeGreaterThanOrEqual(0.25)
+          expect(t, `${bot.team} ${n} band position`).toBeLessThanOrEqual(0.55)
+          expect(v.clone().sub(pad.clone().multiplyScalar(t)).length(), `${bot.team} ${n} band radius`).toBeLessThanOrEqual(0.08)
         }
+        expect(ts.length, n).toBeGreaterThan(0)
+        expect((Math.max(...ts) - Math.min(...ts)) * pad.length(), `${n} band length`).toBeGreaterThanOrEqual(0.075)
       }
-      expect(token(body, other)).toEqual([])
-      for (const hex of [NEUTRAL_TOKENS.helmet, NEUTRAL_TOKENS.gear, NEUTRAL_TOKENS.visor]) expect(token(body, hex).some((i) => vest.includes(i))).toBe(false)
-      for (const n of ['thighL', 'thighR', 'shinL', 'shinR', 'gun']) {
-        expect(token(part(bot.id, n).geometry, T), `${bot.team} ${n}`).toEqual([])
-        expect(token(part(bot.id, n).geometry, other), `${bot.team} ${n}`).toEqual([])
+      // body: a chest patch on the front, a back panel on the back, nothing covering the panel, every team-token vertex inside one of two boxes
+      const body = part(bot.id, 'body').geometry
+      const bp = body.getAttribute('position')
+      const marks = token(body, T)
+      const front = marks.filter((i) => bp.getZ(i) < 0)
+      const back = marks.filter((i) => bp.getZ(i) > 0)
+      expect(front.length + back.length).toBe(marks.length)
+      const ext = (is: number[], a: 'getX' | 'getY') => Math.max(...is.map((i) => bp[a](i))) - Math.min(...is.map((i) => bp[a](i)))
+      expect(ext(front, 'getX')).toBeGreaterThanOrEqual(0.18)
+      expect(ext(front, 'getY')).toBeGreaterThanOrEqual(0.12)
+      expect(ext(back, 'getX')).toBeGreaterThanOrEqual(0.21)
+      expect(ext(back, 'getY')).toBeGreaterThanOrEqual(0.135)
+      expect(Math.min(...front.map((i) => bp.getY(i)))).toBeGreaterThanOrEqual(1.26 - 0.03)
+      expect(Math.max(...front.map((i) => bp.getY(i)))).toBeLessThanOrEqual(1.4 + 0.03)
+      const [bx0, bx1] = [Math.min(...back.map((i) => bp.getX(i))), Math.max(...back.map((i) => bp.getX(i)))]
+      const [by0, by1] = [Math.min(...back.map((i) => bp.getY(i))), Math.max(...back.map((i) => bp.getY(i)))]
+      const behind = Array.from({ length: bp.count }, (_, i) => i).filter((i) => bp.getX(i) >= bx0 - EPS && bp.getX(i) <= bx1 + EPS && bp.getY(i) >= by0 - EPS && bp.getY(i) <= by1 + EPS)
+      expect(Math.max(...back.map((i) => bp.getZ(i))), 'nothing covers the back panel').toBeGreaterThanOrEqual(Math.max(...behind.map((i) => bp.getZ(i))) - EPS)
+      // the same rule on the surface, not only on the vertices: a ray from behind at five points of the panel first hits the panel
+      views.update(state)
+      root(bot.id).updateMatrixWorld(true)
+      const ray = new THREE.Raycaster()
+      const colour = body.getAttribute('color')
+      const want = new THREE.Color(T)
+      for (const [fx, fy] of [[0, 1.3], [0.05, 1.28], [-0.05, 1.34], [0.06, 1.33], [-0.06, 1.27]] as const) {
+        ray.set(new THREE.Vector3(bot.pos[0] + fx, bot.pos[1] + fy, bot.pos[2] + 1), new THREE.Vector3(0, 0, -1))
+        const face = ray.intersectObject(part(bot.id, 'body'))[0]!.face!
+        const seen = [colour.getX(face.a), colour.getY(face.a), colour.getZ(face.a)]
+        const off = Math.max(abs(seen[0]! - want.r), abs(seen[1]! - want.g), abs(seen[2]! - want.b))
+        expect(off, `${bot.team} panel point ${fx}, ${fy} is seen from behind`).toBeLessThan(1e-4)
       }
+      for (const i of marks) {
+        const [x, y, z] = [bp.getX(i), bp.getY(i), bp.getZ(i)]
+        const inChest = abs(x) <= 0.14 && y >= 1.23 && y <= 1.43 && z >= -0.22 && z <= -0.13
+        const inBack = abs(x) <= 0.14 && y >= 1.22 && y <= 1.43 && z >= 0.12 && z <= 0.27
+        expect(inChest || inBack, `${bot.team} team-token vertex ${i} is in a mark box`).toBe(true)
+      }
+      // the area of the marks that face away from the figure
+      let area = markArea(body, T)
+      for (const n of ['armL', 'armR']) {
+        const g = part(bot.id, n).geometry
+        const p = g.getAttribute('position')
+        const pad = new THREE.Vector3()
+        const padIdx = token(g, NEUTRAL_TOKENS.ranger)
+        for (const i of padIdx) pad.add(new THREE.Vector3().fromBufferAttribute(p, i))
+        area += markArea(g, T, pad.divideScalar(padIdx.length))
+      }
+      expect(area, `${bot.team} team-mark area`).toBeGreaterThanOrEqual(0.1)
+      expect(area, `${bot.team} team-mark area`).toBeLessThanOrEqual(0.22)
+      // the other team's token is nowhere, and the legs and the gun carry neither
+      for (const n of PART_NAMES) expect(token(part(bot.id, n).geometry, other), `${bot.team} ${n}`).toEqual([])
+      for (const n of ['thighL', 'thighR', 'shinL', 'shinR', 'gun']) expect(token(part(bot.id, n).geometry, T), `${bot.team} ${n}`).toEqual([])
+      expect(verts(bot.id, ['body'], () => kind(body, MK.camo).filter((i) => marks.includes(i)))).toEqual([])
+    }
+  })
+
+  both('the carrier is sand: every carrier vertex has exactly the colour `NEUTRAL_TOKENS.coyote` 0x7d6c52, the token is at least 20 CIE76 from both team tokens (unlit, computed 46.4 and 50.2), and the carrier token is at least 10 CIE76 (unlit) from every camo tone of both teams (computed: 11.0 or more, the Ashfall tones as moved in "Colours (tokens)")', (level) => {
+    const { state, bot, views, part, token, kind, verts } = setup(level)
+    bot.yaw = 0
+    views.update(state)
+    const g = part(bot.id, 'body').geometry
+    const p = g.getAttribute('position')
+    // the hydration pack's zip is the one other web part in the box (NEUTRAL_TOKENS.black, 0.0024 m thick); it is left out by its token (BL-98, round 2 of the spec review)
+    const skip = new Set([...token(g, TEAM_TOKENS.A), ...token(g, TEAM_TOKENS.B), ...token(g, NEUTRAL_TOKENS.balaclava), ...token(g, NEUTRAL_TOKENS.black)])
+    const cloth = new Set([...kind(g, MK.web), ...kind(g, MK.fabric)])
+    const carrier = Array.from({ length: p.count }, (_, i) => i).filter((i) => cloth.has(i) && !skip.has(i) && abs(p.getX(i)) <= 0.23 && p.getY(i) >= 1.01 && p.getY(i) <= 1.48 && p.getZ(i) >= -0.22 && p.getZ(i) <= 0.23)
+    expect(carrier.length).toBeGreaterThan(100)
+    const coyote = new Set(token(g, NEUTRAL_TOKENS.coyote))
+    for (const i of carrier) expect(coyote.has(i), `carrier vertex ${i} is coyote`).toBe(true)
+    // read through the mesh matrices: the same vertices, world minus feet, lie in the carrier box
+    const world = verts(bot.id, ['body'], () => carrier)
+    expect(world).toHaveLength(carrier.length)
+    for (const v of world) expect(Math.abs(v.x) <= 0.23 && v.y >= 1.01 && v.y <= 1.48 && v.z >= -0.22 && v.z <= 0.23, `carrier vertex at ${v.toArray().join()} is in the box`).toBe(true)
+    for (const team of ['A', 'B'] as const) {
+      expect(cie76Hex(NEUTRAL_TOKENS.coyote, TEAM_TOKENS[team])).toBeGreaterThanOrEqual(20)
+      for (const tone of [...CAMO_TOKENS.A, ...CAMO_TOKENS.B]) expect(cie76Hex(NEUTRAL_TOKENS.coyote, tone), `camo 0x${tone.toString(16)}`).toBeGreaterThanOrEqual(10)
     }
   })
 
@@ -547,11 +685,24 @@ describe('humanoid figures v2 (BL-98, BL-88, BL-31, BL-40)', () => {
     }
   })
 
-  it("the figure's footprint, height and zones equal the hit box: BODY.width is 0.6, standing 1.8, crouched 1.2, and no file under `src/sim/` changes for BL-98 to BL-100: `git diff 69e090d -- src/sim` touches only `bots.ts`, `tuning.ts`, `bots.test.ts`, `tuning.test.ts` (and `selectors.ts` only where `radarModel` calls `guardReach`), the changes of BL-101", () => {
+  it('GUN_MOUNT.rifle is pos (0.0837, 0.5125, -0.1108) within 0.005, pitch -0.45 and yaw 0.12 within 0.01', () => {
+    const m = GUN_MOUNT.rifle
+    // the derivation: the prototype's pocket (0.085, 0.49, -0.10) plus the carbine's rotation applied to the gun-frame offset (0, 0.025, 0)
+    const rot = new THREE.Euler(m.pitch, m.yaw, 0, 'YXZ')
+    const derived = new THREE.Vector3(0, 0.025, 0).applyEuler(rot).add(new THREE.Vector3(0.085, 0.49, -0.1))
+    expect(derived.distanceTo(new THREE.Vector3(...m.pos))).toBeLessThanOrEqual(0.005)
+    expect(abs(m.pos[0] - 0.0837)).toBeLessThanOrEqual(0.005)
+    expect(abs(m.pos[1] - 0.5125)).toBeLessThanOrEqual(0.005)
+    expect(abs(m.pos[2] + 0.1108)).toBeLessThanOrEqual(0.005)
+    expect(abs(m.pitch + 0.45)).toBeLessThanOrEqual(0.01)
+    expect(abs(m.yaw - 0.12)).toBeLessThanOrEqual(0.01)
+  })
+
+  both("the figure's footprint, height and zones equal the hit box: BODY.width is 0.6, standing 1.8, crouched 1.2, and no file under `src/sim/` changes for BL-98 to BL-100: `git diff 69e090d -- src/sim` touches only `bots.ts`, `tuning.ts`, `bots.test.ts`, `tuning.test.ts` (and `selectors.ts` only where `radarModel` calls `guardReach`), the changes of BL-101", (level) => {
     expect(BODY.width).toBe(0.6)
     expect(BODY.standHeight).toBe(1.8)
     expect(BODY.crouchHeight).toBe(1.2)
-    const { state, bot, views, verts, bounds } = setup()
+    const { bot, views, state, verts, bounds } = setup(level)
     bot.yaw = 0
     views.update(state)
     const stand = bounds(verts(bot.id, PART_NAMES))
@@ -607,5 +758,513 @@ describe('humanoid figures v2 (BL-98, BL-88, BL-31, BL-40)', () => {
     expect(token(part(bot.id, 'body').geometry, TEAM_TOKENS[bot.team]).length).toBeGreaterThan(0)
     expect(state.bots).toHaveLength(11)
     expect(GUN_TOKENS.body).toBe(NEUTRAL_TOKENS.gun)
+  })
+
+  // ---- the lines that are written for the near level only (BL-103 lists which lines run again at the far level) -------------------------
+
+  /** The clauses of the no-skin line that run at both levels (BL-98, BL-103): the nose bump and the relief are near only. */
+  function noSkin(level: Level): { bot: ReturnType<typeof setup>['bot']; g: THREE.BufferGeometry; bala: Set<number>; p: THREE.BufferAttribute | THREE.InterleavedBufferAttribute } {
+    const { bot, part, token, kind } = setup(level)
+    for (const n of PART_NAMES) expect(part(bot.id, n).geometry.getAttribute('mk').count, n).toBeGreaterThan(0)
+    for (const n of PART_NAMES) expect(kind(part(bot.id, n).geometry, 5), `${n} has no skin`).toEqual([])
+    const g = part(bot.id, 'body').geometry
+    const p = g.getAttribute('position')
+    const bala = new Set(token(g, NEUTRAL_TOKENS.balaclava))
+    // the head-and-neck region: the head ellipsoid grown by 0.03 m (centre (0, 1.66, 0.006), radii (0.116, 0.138, 0.130)) and the neck cylinder |x|, |z| at most 0.08, y 1.51 to 1.552
+    const inRegion = (i: number): boolean => {
+      const [x, y, z] = [p.getX(i), p.getY(i), p.getZ(i)]
+      return (x / 0.116) ** 2 + ((y - 1.66) / 0.138) ** 2 + ((z - 0.006) / 0.13) ** 2 <= 1 || (abs(x) <= 0.08 && abs(z) <= 0.08 && y >= 1.51 && y <= 1.552)
+    }
+    for (const i of kind(g, MK.fabric)) if (inRegion(i)) expect(bala.has(i), `head or neck vertex ${i}`).toBe(true)
+    const lens = new Set(token(g, NEUTRAL_TOKENS.lens))
+    for (const i of kind(g, MK.lens)) expect(lens.has(i)).toBe(true)
+    // no skin-like token (hue 20 to 40 degrees, saturation 0.25 to 0.6, lightness 0.35 to 0.7 in HSL: the balaclava, the camo, the coyote and the lens pass) and no balaclava cloth below y 1.50
+    const c = g.getAttribute('color')
+    const hsl = { h: 0, s: 0, l: 0 }
+    const colour = new THREE.Color()
+    for (let i = 0; i < c.count; i++) {
+      colour.setRGB(c.getX(i), c.getY(i), c.getZ(i), THREE.LinearSRGBColorSpace).getHSL(hsl, THREE.SRGBColorSpace)
+      const skinLike = hsl.h * 360 >= 20 && hsl.h * 360 <= 40 && hsl.s >= 0.25 && hsl.s <= 0.6 && hsl.l >= 0.35 && hsl.l <= 0.7
+      if (skinLike) throw new Error(`vertex ${i} of body has a skin-like colour (h ${(hsl.h * 360).toFixed(0)}, s ${hsl.s.toFixed(2)}, l ${hsl.l.toFixed(2)})`)
+    }
+    for (const i of bala) expect(p.getY(i), `balaclava vertex ${i}`).toBeGreaterThanOrEqual(1.5 - EPS)
+    return { bot, g, bala, p }
+  }
+
+  it('the figure has no skin: no vertex of any mesh has the kind skin, every vertex of `body` of kind fabric inside the head-and-neck region (defined in the note below) carries the balaclava token, every vertex of kind lens carries the lens token, and the head has a nose bump (a balaclava-token vertex of `body` with z less than -0.104 (0.010 m ahead of the head front); the highest relief on the head is at most 0.014), no vertex of `body` carries a skin-like token and no balaclava-token vertex of `body` lies below y 1.50', () => {
+    const { bala, p } = noSkin('near')
+    const nose = [...bala].filter((i) => p.getZ(i) < -0.104)
+    expect(nose.length, 'a nose bump').toBeGreaterThan(0)
+    // the relief of a head vertex: its distance outside the head ellipsoid along the ray from the ellipsoid's centre, |v - c| (1 - 1 / |u|), u the vertex in ellipsoid units
+    const c = [0, 1.66, 0.006]
+    const r = [0.086, 0.108, 0.1]
+    let relief = 0
+    let heads = 0
+    for (const i of bala) {
+      if (p.getY(i) < 1.6 || p.getY(i) > 1.77) continue
+      heads++
+      const d = [p.getX(i) - c[0]!, p.getY(i) - c[1]!, p.getZ(i) - c[2]!]
+      const u = Math.hypot(d[0]! / r[0]!, d[1]! / r[1]!, d[2]! / r[2]!)
+      relief = Math.max(relief, Math.hypot(...(d as [number, number, number])) * (1 - 1 / u))
+    }
+    expect(heads, 'head vertices').toBeGreaterThan(100)
+    expect(relief, 'the highest relief on the head').toBeLessThanOrEqual(0.014)
+  })
+  it('the figure has no skin at the far level: no vertex of kind skin, the head and neck carry the balaclava token and the lens the lens token (the nose bump may be dropped, BL-103) [far level, BL-103]', () => {
+    noSkin('far')
+  })
+
+  it('the neck is short and the collar is camo: the highest camo-kind vertex of the collar (the camo-kind vertices of body with |x| at most 0.10 and y from 1.50 to 1.55) is at y 1.532 to 1.55 (so the cloth between the collar\'s rolled edge and the chin, 1.552 less that height, is at most 0.02 m, tested directly), and the visible neck, the balaclava-token vertices of body from y 1.50 up to y 1.552 (the lowest head vertex), is not empty (at least 24 vertices; the old clause "spans at most 0.06 m" could not fail, see the note)', () => {
+    const { bot, part, token, kind } = setup()
+    const g = part(bot.id, 'body').geometry
+    const p = g.getAttribute('position')
+    const collar = kind(g, MK.camo).filter((i) => abs(p.getX(i)) <= 0.1 && p.getY(i) >= 1.5 && p.getY(i) <= 1.55)
+    expect(collar.length, 'collar vertices').toBeGreaterThan(0)
+    const top = Math.max(...collar.map((i) => p.getY(i)))
+    expect(top).toBeGreaterThanOrEqual(1.532)
+    expect(top).toBeLessThanOrEqual(1.55)
+    expect(1.552 - top, 'the cloth between the collar and the chin').toBeLessThanOrEqual(0.02)
+    const neck = token(g, NEUTRAL_TOKENS.balaclava).filter((i) => p.getY(i) >= 1.5 - EPS && p.getY(i) <= 1.552)
+    expect(neck.length, 'the visible neck').toBeGreaterThanOrEqual(24)
+  })
+
+  it('the glasses read: the lens-kind vertices of body form a strip at least 0.17 m wide and 0.035 m tall at y 1.65 to 1.70, in front of the head (z below -0.04), and poly-kind rim vertices of token NEUTRAL_TOKENS.rim (0x2e322e) lie above and below it', () => {
+    const { bot, part, token, kind } = setup()
+    const g = part(bot.id, 'body').geometry
+    const p = g.getAttribute('position')
+    const lens = kind(g, MK.lens)
+    expect(lens.length).toBeGreaterThan(0)
+    const front = lens.filter((i) => p.getZ(i) < -0.04) // the strip in front of the head; its ends wrap round towards the ears
+    const xs = front.map((i) => p.getX(i))
+    const ys = lens.map((i) => p.getY(i))
+    expect(Math.max(...xs) - Math.min(...xs), 'strip width').toBeGreaterThanOrEqual(0.17)
+    expect(Math.max(...ys) - Math.min(...ys), 'strip height').toBeGreaterThanOrEqual(0.035)
+    expect(Math.min(...ys)).toBeGreaterThanOrEqual(1.65 - EPS)
+    expect(Math.max(...ys)).toBeLessThanOrEqual(1.7 + EPS)
+    const poly = new Set(kind(g, MK.poly))
+    const rim = token(g, NEUTRAL_TOKENS.rim).filter((i) => poly.has(i))
+    expect(NEUTRAL_TOKENS.rim).toBe(0x2e322e)
+    expect(rim.some((i) => p.getY(i) > Math.max(...ys)), 'a rim above the lens').toBe(true)
+    expect(rim.some((i) => p.getY(i) < Math.min(...ys)), 'a rim below the lens').toBe(true)
+  })
+
+  it('gloves and boots are leather: every vertex of armL and armR that carries NEUTRAL_TOKENS.gloves has the kind 8 (leather), every boot-token vertex of shinL and shinR has the kind 8, and the sole-token vertices stay poly (3)', () => {
+    const { bot, part, token } = setup()
+    for (const n of ['armL', 'armR']) {
+      const g = part(bot.id, n).geometry
+      const mk = g.getAttribute('mk')
+      const gloves = token(g, NEUTRAL_TOKENS.gloves)
+      expect(gloves.length, `${n} glove vertices`).toBeGreaterThan(0)
+      for (const i of gloves) expect(mk.getX(i), `${n} glove vertex ${i}`).toBe(8)
+    }
+    for (const n of ['shinL', 'shinR']) {
+      const g = part(bot.id, n).geometry
+      const mk = g.getAttribute('mk')
+      const boots = token(g, NEUTRAL_TOKENS.boots)
+      expect(boots.length, `${n} boot vertices`).toBeGreaterThan(0)
+      for (const i of boots) expect(mk.getX(i), `${n} boot vertex ${i}`).toBe(8)
+      const sole = token(g, NEUTRAL_TOKENS.sole)
+      expect(sole.length, `${n} sole vertices`).toBeGreaterThan(0)
+      for (const i of sole) expect(mk.getX(i), `${n} sole vertex ${i}`).toBe(3)
+    }
+  })
+
+  both('camo and kinds: every vertex of every mesh has the attribute mk (material kind); camo-kind vertices have the vertex colour white; no camo-kind vertex is in the gun mesh or carries the glove, boot, sole or balaclava token; camo-kind vertices are present in body, both arms, both thighs and both shins', (level) => {
+    const { bot, part, token, kind } = setup(level)
+    const white = new THREE.Color(0xffffff)
+    for (const n of PART_NAMES) {
+      const g = part(bot.id, n).geometry
+      expect(g.getAttribute('mk'), `${n} has mk`).toBeDefined()
+      expect(g.getAttribute('mk').count).toBe(g.getAttribute('position').count)
+      const camo = kind(g, MK.camo)
+      const c = g.getAttribute('color')
+      for (const i of camo) expect([c.getX(i), c.getY(i), c.getZ(i)], `${n} camo vertex is white`).toEqual([white.r, white.g, white.b])
+      const banned = new Set([NEUTRAL_TOKENS.gloves, NEUTRAL_TOKENS.boots, NEUTRAL_TOKENS.sole, NEUTRAL_TOKENS.balaclava].flatMap((h) => token(g, h)))
+      for (const i of camo) expect(banned.has(i), n).toBe(false)
+      if (n === 'gun') expect(camo, 'no camo on the gun').toEqual([])
+      else expect(camo.length, `${n} has camo`).toBeGreaterThan(0)
+    }
+  })
+
+  it('the figure\'s parts exist: each part below has at least 24 vertices of its token or kind inside its box, the figure standing at yaw 0, boxes in the figure frame (feet at y 0, facing -z, vertices read through the mesh matrices as the other tests do)', () => {
+    const { bot, state, views, verts, token, kind } = setup()
+    bot.yaw = 0
+    views.update(state)
+    type Box = [number, number, number, number, number, number]
+    const inBox = (v: THREE.Vector3, b: Box) => v.x >= b[0] && v.x <= b[1] && v.y >= b[2] && v.y <= b[3] && v.z >= b[4] && v.z <= b[5]
+    const has = (name: string, b: Box, pick: (g: THREE.BufferGeometry) => number[], label: string): THREE.Vector3[] => {
+      const vs = verts(bot.id, [name], (_n, g) => pick(g)).filter((v) => inBox(v, b))
+      expect(vs.length, label).toBeGreaterThanOrEqual(24)
+      return vs
+    }
+    const both2 = (g: THREE.BufferGeometry, mk: number, hex: number) => {
+      const k = new Set(kind(g, mk))
+      return token(g, hex).filter((i) => k.has(i))
+    }
+    const N = NEUTRAL_TOKENS
+    has('body', [-0.157, 0.157, 1.668, 1.838, -0.159, 0.175], (g) => kind(g, MK.camo), 'helmet cover')
+    has('body', [-0.148, -0.08, 1.573, 1.7, -0.063, 0.087], (g) => both2(g, MK.poly, N.black), 'left headset cup')
+    has('body', [0.08, 0.148, 1.573, 1.7, -0.063, 0.087], (g) => both2(g, MK.poly, N.black), 'right headset cup')
+    const antenna = has('body', [-0.215, -0.15, 1.24, 1.7, -0.01, 0.105], (g) => both2(g, MK.poly, N.black), 'antenna')
+    expect(Math.max(...antenna.map((v) => v.y))).toBeLessThanOrEqual(1.66 + 0.001)
+    has('body', [-0.119, 0.119, 1.626, 1.726, -0.129, -0.004], (g) => kind(g, MK.lens), 'lens')
+    has('body', [-0.165, 0.165, 1.23, 1.44, -0.125, -0.09], (g) => both2(g, MK.web, N.coyote), 'front plate bag')
+    has('body', [-0.165, 0.165, 1.23, 1.44, 0.09, 0.11], (g) => both2(g, MK.web, N.coyote), 'back plate bag')
+    for (const x of [-0.088, 0, 0.088]) has('body', [x - 0.043, x + 0.043, 1.06, 1.285, -0.246, -0.19], (g) => token(g, N.coyote), `pouch at x ${x}`)
+    has('body', [-0.23, -0.18, 1.05, 1.3, -0.065, 0.085], (g) => token(g, N.coyote), 'radio pouch')
+    has('body', [0.18, 0.23, 1.05, 1.25, -0.06, 0.08], (g) => token(g, N.coyote), 'first-aid pouch')
+    has('body', [-0.14, 0.14, 1.09, 1.45, 0.17, 0.255], (g) => token(g, N.coyote), 'hydration pack')
+    has('body', [-0.19, 0.19, 0.92, 1.03, -0.145, 0.145], (g) => both2(g, MK.web, N.black), 'belt')
+    has('body', [-0.163, 0.163, 1.662, 1.735, -0.166, 0.182], (g) => both2(g, MK.poly, N.ranger), 'helmet rim')
+    has('body', [-0.054, 0.054, 1.705, 1.808, -0.172, -0.082], (g) => both2(g, MK.poly, N.black), 'helmet front mount')
+    has('body', [0.076, 0.148, 1.705, 1.765, -0.09, 0.1], (g) => both2(g, MK.poly, N.black), 'right side rail')
+    has('body', [-0.148, -0.076, 1.705, 1.765, -0.09, 0.1], (g) => both2(g, MK.poly, N.black), 'left side rail')
+    has('body', [0.035, 0.16, 1.445, 1.505, -0.15, 0.15], (g) => both2(g, MK.web, N.coyote), 'right shoulder strap')
+    has('body', [-0.16, -0.035, 1.445, 1.505, -0.15, 0.15], (g) => both2(g, MK.web, N.coyote), 'left shoulder strap')
+    const collar = verts(bot.id, ['body'], (_n, g) => kind(g, MK.camo)).filter((v) => inBox(v, [-0.105, 0.105, 1.47, 1.53, -0.105, 0.105]))
+    expect(collar.length, 'collar region keeps camo vertices').toBeGreaterThanOrEqual(24)
+    has('thighL', [-0.228, -0.186, 0.57, 0.77, -0.088, 0.088], (g) => kind(g, MK.camo), 'left thigh pocket')
+    has('thighR', [0.186, 0.228, 0.57, 0.77, -0.088, 0.088], (g) => kind(g, MK.camo), 'right thigh pocket')
+    has('shinL', [-0.169, -0.011, -0.03, 0.055, -0.225, 0.085], (g) => both2(g, MK.poly, N.sole), 'left sole')
+    has('shinR', [0.011, 0.169, -0.03, 0.055, -0.225, 0.085], (g) => both2(g, MK.poly, N.sole), 'right sole')
+    has('shinL', [-0.168, -0.012, 0.34, 0.51, -0.125, -0.01], (g) => both2(g, MK.poly, N.ranger), 'left knee pad')
+    has('shinR', [0.012, 0.168, 0.34, 0.51, -0.125, -0.01], (g) => both2(g, MK.poly, N.ranger), 'right knee pad')
+    has('shinL', [-0.172, -0.008, -0.01, 0.21, -0.22, 0.085], (g) => token(g, N.boots), 'left boot')
+    has('shinR', [0.008, 0.172, -0.01, 0.21, -0.22, 0.085], (g) => token(g, N.boots), 'right boot')
+    has('armR', [-0.066, 0.194, 1.099, 1.359, -0.401, -0.141], (g) => token(g, N.gloves), 'right glove on the grip')
+    has('armL', [-0.088, 0.172, 1.059, 1.319, -0.586, -0.326], (g) => token(g, N.gloves), 'left glove under the handguard')
+  })
+
+  it('each arm\'s fixed elbow has an interior angle of 65 to 135 degrees', () => {
+    const { bot, part, token } = setup()
+    const angles: Record<string, number> = {}
+    for (const n of ['armL', 'armR']) {
+      const g = part(bot.id, n).geometry
+      const p = g.getAttribute('position')
+      const centre = (hex: number) => {
+        const idx = token(g, hex)
+        return idx.reduce((s, i) => s.add(new THREE.Vector3().fromBufferAttribute(p, i)), new THREE.Vector3()).divideScalar(idx.length)
+      }
+      const elbow = centre(NEUTRAL_TOKENS.ranger)
+      const toShoulder = new THREE.Vector3(0, 0, 0).sub(elbow).normalize() // the shoulder pivot is the origin of the arm geometry
+      const toGlove = centre(NEUTRAL_TOKENS.gloves).sub(elbow).normalize()
+      angles[n] = (Math.acos(toShoulder.dot(toGlove)) * 180) / Math.PI
+      expect(angles[n], n).toBeGreaterThanOrEqual(65)
+      expect(angles[n], n).toBeLessThanOrEqual(135)
+    }
+  })
+
+  it('each boot is at most 0.28 m long and 0.20 m high: the boot-token and sole-token vertices of a shin, standing, span at most 0.28 m in z and at most 0.20 m in y', () => {
+    const { bot, verts, token } = setup()
+    for (const n of ['shinL', 'shinR']) {
+      const vs = verts(bot.id, [n], (_n, g) => [...token(g, NEUTRAL_TOKENS.boots), ...token(g, NEUTRAL_TOKENS.sole)])
+      const b = new THREE.Box3().setFromPoints(vs)
+      expect(b.max.z - b.min.z, n).toBeLessThanOrEqual(0.28)
+      expect(b.max.y - b.min.y, n).toBeLessThanOrEqual(0.2)
+    }
+  })
+
+  it('the thigh pocket is at most 0.035 m proud of the thigh surface: in every 0.05 m band of y, the largest distance of a thigh vertex from the thigh axis (horizontal, in x) is at most 0.035 m more than the radius of the thigh profile read at the top of that band, by linear interpolation between the profile points named in the thigh row of the table (0.092 at +0.04, 0.095 at -0.04, 0.09 at -0.16, 0.08 at -0.30, 0.07 at -0.40, 0.066 at -0.45, heights about the hip pivot)', () => {
+    const { bot, part } = setup()
+    const profile: [number, number][] = [[-0.45, 0.066], [-0.4, 0.07], [-0.3, 0.08], [-0.16, 0.09], [-0.04, 0.095], [0.04, 0.092]]
+    const radius = (y: number) => {
+      for (let k = 0; k < profile.length - 1; k++) {
+        const [y0, r0] = profile[k]!
+        const [y1, r1] = profile[k + 1]!
+        if (y >= y0 && y <= y1) return r0 + ((r1 - r0) * (y - y0)) / (y1 - y0)
+      }
+      return y < -0.45 ? 0.066 : 0.092
+    }
+    for (const n of ['thighL', 'thighR']) {
+      const p = part(bot.id, n).geometry.getAttribute('position') // hip-pivot coordinates: the thigh axis is x 0
+      for (let top = 0; top > -0.45; top -= 0.05) {
+        let widest = 0
+        for (let i = 0; i < p.count; i++) if (p.getY(i) <= top + EPS && p.getY(i) > top - 0.05) widest = Math.max(widest, abs(p.getX(i)))
+        expect(widest, `${n} band at ${top.toFixed(2)}`).toBeLessThanOrEqual(radius(top) + 0.035)
+      }
+    }
+  })
+
+  // ---- the far version (BL-103) -----------------------------------------------------------------------------------------------------
+
+  it("a figure 20 m from the player has the far geometry in all 8 meshes (mesh.userData.lod is 'far', and the gun mesh's geometry is gunGeometry(cls, 'far')) and one 10 m away the near geometry ('near'); the mesh names, the pivots and the material object are the same in both", () => {
+    const { state, bot, views, root, meshes, place, part } = setup()
+    const names = (id: number) => meshes(id).map((m) => m.name)
+    const pivots = (id: number) => ['hipL', 'hipR', 'kneeL', 'kneeR', 'shoulderL', 'shoulderR', 'upper', 'rig'].map((n) => root(id).getObjectByName(n)!.position.toArray())
+    for (const cls of Object.keys(GUN_OF) as GunClass[]) {
+      bot.weapon = GUN_OF[cls]
+      place(bot, 10)
+      views.update(state)
+      const m0 = material(meshes(bot.id)[0]!)
+      const near = { names: names(bot.id), pivots: pivots(bot.id) }
+      expect(meshes(bot.id)).toHaveLength(8)
+      for (const m of meshes(bot.id)) expect(m.userData.lod, `${cls} ${m.name} near`).toBe('near')
+      expect(part(bot.id, 'gun').geometry, `${cls} near gun`).toBe(gunGeometry(cls, 'near'))
+      place(bot, 20)
+      views.update(state)
+      for (const m of meshes(bot.id)) expect(m.userData.lod, `${cls} ${m.name} far`).toBe('far')
+      expect(part(bot.id, 'gun').geometry, `${cls} far gun`).toBe(gunGeometry(cls, 'far'))
+      expect(names(bot.id)).toEqual(near.names)
+      expect(pivots(bot.id)).toEqual(near.pivots)
+      expect(material(meshes(bot.id)[0]!)).toBe(m0)
+    }
+  })
+
+  it('the switch has hysteresis: a figure moved from 10 m to 15.4 m stays near, to 15.6 m becomes far, back to 14.6 m stays far, to 14.4 m becomes near; a new figure at 15.0 m starts near and one at 15.1 m starts far; the distance is measured from state.player.pos with the player alive and with the player dead', () => {
+    for (const playerAlive of [true, false]) {
+      const { state, bot, views, meshes, place } = setup()
+      state.player.alive = playerAlive
+      const lod = () => meshes(bot.id)[0]!.userData.lod
+      for (const [d, want] of [[10, 'near'], [15.4, 'near'], [15.6, 'far'], [14.6, 'far'], [14.4, 'near']] as const) {
+        place(bot, d)
+        views.update(state)
+        expect(lod(), `${d} m, player alive ${playerAlive}`).toBe(want)
+      }
+      // a new figure starts near at 15.0 m and far at 15.1 m; the distance is the 3D one from state.player.pos
+      for (const [d, want] of [[15.0, 'near'], [15.1, 'far']] as const) {
+        const fresh = setup()
+        fresh.state.player.alive = playerAlive
+        const p = fresh.state.player.pos
+        fresh.state.bots.push(createActor(70, 'A', [p[0] + d, p[1], p[2]], 0))
+        fresh.views.update(fresh.state)
+        expect(fresh.meshes(70)[0]!.userData.lod, `new figure at ${d} m`).toBe(want)
+      }
+    }
+  })
+
+  it('the far version has 2,000 to 3,000 triangles with the rifle and at most 3,000 with every gun class, and per mesh at most 1,200 body, 200 arm, 120 thigh, 180 shin and the far cap of BL-99 for the gun', () => {
+    // far level: the figure stands 20 m from the player
+    const { state, bot, views, part, meshes } = setup('far')
+    const cap: Record<string, number> = { body: 1200, armL: 200, armR: 200, thighL: 120, thighR: 120, shinL: 180, shinR: 180 }
+    for (const cls of Object.keys(GUN_OF) as GunClass[]) {
+      bot.weapon = GUN_OF[cls]
+      views.update(state)
+      for (const m of meshes(bot.id)) expect(m.userData.lod, `${cls} ${m.name}`).toBe('far')
+      for (const [n, c] of Object.entries(cap)) expect(triangles(part(bot.id, n).geometry), `${cls} ${n}`).toBeLessThanOrEqual(c)
+      expect(triangles(part(bot.id, 'gun').geometry), `${cls} gun`).toBeLessThanOrEqual(FAR_GUN_CAP[cls])
+      const total = meshes(bot.id).reduce((t, m) => t + triangles(m.geometry), 0)
+      expect(total, `${cls} total`).toBeLessThanOrEqual(3000)
+      if (cls === 'rifle') {
+        expect(total, 'rifle total').toBeGreaterThanOrEqual(2000)
+        expect(total, 'rifle total').toBeLessThanOrEqual(3000)
+      }
+    }
+  })
+  it("the far version has the same bounds as the near one: the BL-98 lines listed under this line, by their exact titles as they read after this task, run again with the figure at 20 m (mesh.userData.lod 'far') and pass with the far numbers where they differ (the team-token area at least the near area; the triangle caps are the far numbers of this requirement and are tested by the far triangle line above, not by the near cap line), and the 0.5 m gun rule of BL-99 holds for the far gun geometry", () => {
+    // the far runs of the BL-98 lines are the "[far level, BL-103]" tests above (their figures carry the far gun now); the gun rule: no gun goes beyond z -0.80
+    // (0.5 m ahead of the hit box face at z -0.30), standing, crouched, sprinting and at the extremes of the idle sway
+    for (const cls of Object.keys(GUN_OF) as GunClass[]) {
+      const minZ = (pose: (b: ReturnType<typeof setup>['bot']) => void, sway = 0): number => {
+        const { state, bot, views, root } = setup('far')
+        bot.weapon = GUN_OF[cls]
+        bot.yaw = 0
+        pose(bot)
+        views.update(state)
+        const upper = root(bot.id).getObjectByName('upper')!
+        if (sway) upper.rotation.x = sway
+        root(bot.id).updateMatrixWorld(true)
+        const gun = root(bot.id).getObjectByName('gun') as THREE.Mesh
+        expect(gun.userData.lod, `${cls} far gun mesh`).toBe('far')
+        expect(gun.geometry, `${cls} far gun geometry`).toBe(gunGeometry(cls, 'far'))
+        return new THREE.Box3().setFromObject(gun, true).min.z - bot.pos[2]
+      }
+      expect(minZ(() => {}), `${cls} standing`).toBeGreaterThanOrEqual(-0.8)
+      expect(minZ((b) => (b.stance = 'crouch')), `${cls} crouched`).toBeGreaterThanOrEqual(-0.8)
+      expect(minZ((b) => ((b.sprinting = true), (b.vel = [0, 0, -6.5]))), `${cls} sprinting`).toBeGreaterThanOrEqual(-0.8)
+      expect(minZ(() => {}, 0.012), `${cls} sway +`).toBeGreaterThanOrEqual(-0.8)
+      expect(minZ(() => {}, -0.012), `${cls} sway -`).toBeGreaterThanOrEqual(-0.8)
+    }
+  })
+
+  it('the far team marks are at least as large as the near ones: for each team, the armband vertices of each arm, the chest patch and the back panel of the far geometry cover at least the area (and the bounding width and height) of the same mark of the near geometry, the area measured as BL-98 "Team colour" defines it (the triangles that face away from the figure, the arm cap discs excluded)', () => {
+    for (const team of ['A', 'B'] as const) {
+      const T = TEAM_TOKENS[team]
+      const marks = (level: Level) => {
+        const { state, views, part, token, place } = setup(level)
+        const bot = state.bots.find((b) => b.team === team)!
+        place(bot)
+        views.update(state)
+        const out: Record<string, { area: number; w: number; h: number }> = {}
+        const body = part(bot.id, 'body').geometry
+        const bp = body.getAttribute('position')
+        const box = (g: THREE.BufferGeometry, idx: number[], area: number) => {
+          const p = g.getAttribute('position')
+          const xs = idx.map((i) => p.getX(i))
+          const ys = idx.map((i) => p.getY(i))
+          return { area, w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) }
+        }
+        const t = token(body, T)
+        out.chest = box(body, t.filter((i) => bp.getZ(i) < 0), markArea(body, T, undefined, (c) => c.z < 0))
+        out.back = box(body, t.filter((i) => bp.getZ(i) > 0), markArea(body, T, undefined, (c) => c.z > 0))
+        for (const n of ['armL', 'armR']) {
+          const g = part(bot.id, n).geometry
+          const p = g.getAttribute('position')
+          const pad = new THREE.Vector3()
+          const idx = token(g, NEUTRAL_TOKENS.ranger)
+          for (const i of idx) pad.add(new THREE.Vector3().fromBufferAttribute(p, i))
+          out[n] = box(g, token(g, T), markArea(g, T, pad.divideScalar(idx.length)))
+        }
+        return out
+      }
+      const [near, far] = [marks('near'), marks('far')]
+      let total = 0
+      for (const k of Object.keys(near)) {
+        expect(far[k]!.area, `${team} ${k} area`).toBeGreaterThanOrEqual(near[k]!.area - 1e-9)
+        expect(far[k]!.w, `${team} ${k} width`).toBeGreaterThanOrEqual(near[k]!.w - 1e-4)
+        expect(far[k]!.h, `${team} ${k} height`).toBeGreaterThanOrEqual(near[k]!.h - 1e-4)
+        total += far[k]!.area
+      }
+      expect(total, `${team} far total`).toBeLessThanOrEqual(0.22)
+    }
+  })
+
+  it('the far geometry carries the mk attribute: every vertex of every far mesh, the gun included, has an mk value, and the camo, fabric, web, poly, metal, lens and rail kinds of the near geometry that remain in the far one keep their kind', () => {
+    const near = setup('near')
+    const far = setup('far')
+    for (const n of PART_NAMES) {
+      const gn = near.part(near.bot.id, n).geometry
+      const gf = far.part(far.bot.id, n).geometry
+      expect(gf.getAttribute('mk'), `${n} far has mk`).toBeDefined()
+      expect(gf.getAttribute('mk').count).toBe(gf.getAttribute('position').count)
+      // a colour token keeps its kinds: every kind that a token has in the far mesh it also has in the near mesh
+      const kinds = (g: THREE.BufferGeometry) => {
+        const m = new Map<string, Set<number>>()
+        const c = g.getAttribute('color')
+        const k = g.getAttribute('mk')
+        for (let i = 0; i < c.count; i++) {
+          const key = `${c.getX(i).toFixed(4)},${c.getY(i).toFixed(4)},${c.getZ(i).toFixed(4)}`
+          m.set(key, (m.get(key) ?? new Set()).add(k.getX(i)))
+        }
+        return m
+      }
+      const [kn, kf] = [kinds(gn), kinds(gf)]
+      for (const [key, set] of kf) if (kn.has(key)) for (const k of set) expect(kn.get(key)!.has(k), `${n} ${key} kind ${k}`).toBe(true)
+    }
+  })
+
+  it('the far silhouette of body, arms, thighs and shins together, in front, side and top view, differs from the near one by at most 15 % of the union (the shared helper `silhouette(geometries, view, cell)` in `guns.ts` gets the view \'front\')', () => {
+    const world = (level: Level) => {
+      const { state, bot, views, root, part, place } = setup(level)
+      bot.yaw = 0
+      place()
+      views.update(state)
+      root(bot.id).updateMatrixWorld(true)
+      return ['body', 'armL', 'armR', 'thighL', 'thighR', 'shinL', 'shinR'].map((n) => {
+        const m = part(bot.id, n)
+        return m.geometry.clone().applyMatrix4(m.matrixWorld.clone().premultiply(new THREE.Matrix4().makeTranslation(-bot.pos[0], -bot.pos[1], -bot.pos[2])))
+      })
+    }
+    const [near, far] = [world('near'), world('far')]
+    for (const view of ['front', 'side', 'top'] as const) {
+      const [a, b] = [silhouette(near, view, 0.02), silhouette(far, view, 0.02)]
+      let both = 0
+      for (const k of a) if (b.has(k)) both++
+      const diff = 1 - both / (a.size + b.size - both)
+      expect(diff, view).toBeLessThanOrEqual(0.15)
+    }
+  })
+
+  it('a figure that dies at 20 m keeps the far geometry until removed, and one that dies at 10 m keeps near', () => {
+    for (const [start, want] of [[20, 'far'], [10, 'near']] as const) {
+      const { state, bot, views, meshes, place } = setup()
+      place(bot, start)
+      views.update(state)
+      bot.alive = false
+      bot.deathTick = state.tick
+      state.tick += ticks(0.5)
+      for (const d of [10, 20, 14, 16, 5, 40]) {
+        place(bot, d)
+        views.update(state)
+        for (const m of meshes(bot.id)) expect(m.userData.lod, `dead, moved to ${d} m`).toBe(want)
+      }
+    }
+  })
+
+  it('a figure that respawns at 14.8 m starts near whatever its level before death', () => {
+    const { state, bot, views, meshes, place } = setup()
+    place(bot, 20)
+    views.update(state)
+    expect(meshes(bot.id)[0]!.userData.lod).toBe('far')
+    bot.alive = false
+    bot.deathTick = state.tick
+    state.tick += ticks(DEATH.body) + 5
+    views.update(state)
+    place(bot, 14.8)
+    bot.alive = true
+    views.update(state)
+    for (const m of meshes(bot.id)) expect(m.userData.lod, m.name).toBe('near')
+  })
+})
+
+describe('figure detail normals, baked occlusion and the figure budget (BL-107, BL-103)', () => {
+  it('every vertex of the 8 meshes of a near and a far figure has bao, finite, 0.3 to 1', () => {
+    for (const level of ['near', 'far'] as const) {
+      const { bot, meshes } = setup(level)
+      for (const m of meshes(bot.id)) {
+        const bao = m.geometry.getAttribute('bao')
+        expect(bao, `${level} ${m.name} has bao`).toBeDefined()
+        expect([bao.itemSize, bao.count], `${level} ${m.name}`).toEqual([1, m.geometry.getAttribute('position').count])
+        for (let i = 0; i < bao.count; i++) {
+          const v = bao.getX(i)
+          if (!(Number.isFinite(v) && v >= 0.3 - EPS && v <= 1)) throw new Error(`${level} ${m.name} vertex ${i}: bao ${v}`)
+        }
+      }
+    }
+  })
+
+  it('the occlusion bake happens on a near figure: its body, armL and armR each have a minimum bao under 0.8 and at least 5 % of their vertices under 1, so an occluded vertex is darker than an open one (a bake that does nothing leaves every vertex at 1)', () => {
+    const { bot, meshes } = setup('near')
+    for (const m of meshes(bot.id).filter((o) => ['body', 'armL', 'armR'].includes(o.name))) {
+      const bao = m.geometry.getAttribute('bao')
+      let min = 1
+      let shaded = 0
+      for (let i = 0; i < bao.count; i++) {
+        min = Math.min(min, bao.getX(i))
+        if (bao.getX(i) < 1) shaded++
+      }
+      expect(min, `${m.name} darkest vertex`).toBeLessThan(0.8)
+      expect(shaded / bao.count, `${m.name} share of vertices under 1`).toBeGreaterThanOrEqual(0.05)
+    }
+  })
+
+  it('the bake of `finish` on a fixture: a vertex whose normal faces a proxy capsule of another owner at one radius reads exactly the floor 0.3, and one at two radii reads 1 - 0.9 * 0.25 = 0.775 (floor 0.3, strength 0.9)', () => {
+    const vertexAt = (x: number, r: number): number => {
+      // one point at the origin with its normal on +x, the proxy sphere (a = b) of radius r at (x, 0, 0), another owner
+      const g = new THREE.BufferGeometry()
+      g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(9), 3))
+      g.setAttribute('normal', new THREE.BufferAttribute(new Float32Array([1, 0, 0, 1, 0, 0, 1, 0, 0]), 3))
+      const out = finish([{ g, owner: 1 }], [cap([x, 0, 0], [x, 0, 0], r, 2)])
+      return out.getAttribute('bao').getX(0)
+    }
+    expect(vertexAt(1, 1)).toBeCloseTo(0.3, 6)
+    expect(vertexAt(2, 1)).toBeCloseTo(0.775, 6)
+  })
+
+  it('a figure\'s material has uDetail 1 within 10 m and 0 at 20 m', () => {
+    const detail = stubDetail()
+    for (const [level, want] of [['near', 1], ['far', 0]] as const) {
+      const { bot, meshes } = setup(level, detail)
+      expect(material(meshes(bot.id)[0]!).userData.uDetail.value, `${level} with a set`).toBe(want)
+      // with a null set, the second case of the line: 0 at both distances
+      const none = setup(level, null)
+      expect(material(none.meshes(none.bot.id)[0]!).userData.uDetail.value, `${level} with null`).toBe(0)
+    }
+    // the value follows the level when a figure crosses the band (14.5 to 15.5 m)
+    const { state, bot, views, meshes, place } = setup('near', detail)
+    place(bot, 15.6)
+    views.update(state)
+    expect(material(meshes(bot.id)[0]!).userData.uDetail.value).toBe(0)
+    place(bot, 14.4)
+    views.update(state)
+    expect(material(meshes(bot.id)[0]!).userData.uDetail.value).toBe(1)
+  })
+
+  it('the far geometry carries the attribute bao on all 8 meshes, and a far figure\'s material has uDetail 0 and a near figure\'s 1', () => {
+    const detail = stubDetail()
+    const far = setup('far', detail)
+    for (const m of far.meshes(far.bot.id)) expect(m.geometry.getAttribute('bao'), `far ${m.name}`).toBeDefined()
+    expect(material(far.meshes(far.bot.id)[0]!).userData.uDetail.value).toBe(0)
+    const near = setup('near', detail)
+    expect(material(near.meshes(near.bot.id)[0]!).userData.uDetail.value).toBe(1)
   })
 })

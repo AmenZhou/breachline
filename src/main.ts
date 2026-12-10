@@ -5,12 +5,19 @@ import { attachInput, attachScoreboardKey } from './input'
 import { frameMicros } from './loop'
 import { MAPS, parseMapParam } from './map'
 import { createRenderer } from './render/renderer'
+import { loadFigureDetail, loadWorldTextures } from './render/world'
 import { createHud } from './ui/hud'
 import { createUi } from './ui/overlays'
 
 const map = MAPS[parseMapParam(location.search)]
 const game = createGame(map)
-const view = createRenderer(document.getElementById('app')!, map, game.settings)
+// BL-105: the world's image files load first. While they do, #app shows the plain word and nothing else exists (no menu, Start button, input or
+// HUD), so Start cannot be pressed without a view. A failed or late load gives null and today's look; it never blocks the game.
+const app = document.getElementById('app')!
+app.textContent = 'Loading'
+const [textures, detail] = await Promise.all([loadWorldTextures(), loadFigureDetail()]) // BL-107: the figure bumps load beside the world; neither waits for the other
+app.replaceChildren()
+const view = createRenderer(app, map, game.settings, textures, detail)
 const isLocked = (): boolean => document.pointerLockElement === view.canvas
 const hud = createHud(document, map, document.body, () => leaveMatch(game))
 attachScoreboardKey(window, hud.setScoreboard)

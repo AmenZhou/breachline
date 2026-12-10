@@ -13,6 +13,7 @@ import { floorOf } from '../sim/selectors'
 import { createActor } from '../sim/state'
 import { BODY, MOVE, WORLD } from '../sim/tuning'
 import { arena, sim } from '../testing/helpers'
+import { stubTextures } from '../testing/scenes'
 import { MAPS, parseMapParam } from './index'
 import { longshore } from './longshore'
 import { type MapData, type Vec3, validateMap } from './map'
@@ -104,17 +105,23 @@ describe('map format (BL-9)', () => {
     }
   })
   it('collision boxes and render boxes are built from the same list', () => {
-    const { boxInstances } = buildScene(map)
-    expect(boxInstances.length).toBe(map.boxes.length)
-    boxInstances.forEach((inst, i) => {
-      // instance i is the unit cube placed on box i by its instance matrix (BL-9, BL-88)
-      const b = new Box3(new Vector3(-0.5, -0.5, -0.5), new Vector3(0.5, 0.5, 0.5)).applyMatrix4(inst.mesh.getMatrixAt(inst.instanceId, new Matrix4()))
-      const box = map.boxes[i]!
-      expect(inst.boxIndex).toBe(i)
-      // the instance matrix is stored as float32, so compare to 4 decimals
-      b.min.toArray().forEach((v, k) => expect(v).toBeCloseTo(box.min[k]!, 4))
-      b.max.toArray().forEach((v, k) => expect(v).toBeCloseTo(box.max[k]!, 4))
-    })
+    // for buildScene(map) and for the textured scene (BL-105): box i keeps its bounds, and the trim mesh of BL-106 is not a box instance
+    for (const textures of [null, stubTextures()]) {
+      const { boxInstances, scene } = buildScene(map, textures)
+      expect(boxInstances.length).toBe(map.boxes.length)
+      boxInstances.forEach((inst, i) => {
+        // instance i is the unit cube placed on box i by its instance matrix (BL-9, BL-88)
+        const b = new Box3(new Vector3(-0.5, -0.5, -0.5), new Vector3(0.5, 0.5, 0.5)).applyMatrix4(inst.mesh.getMatrixAt(inst.instanceId, new Matrix4()))
+        const box = map.boxes[i]!
+        expect(inst.boxIndex).toBe(i)
+        // the instance matrix is stored as float32, so compare to 4 decimals
+        b.min.toArray().forEach((v, k) => expect(v).toBeCloseTo(box.min[k]!, 4))
+        b.max.toArray().forEach((v, k) => expect(v).toBeCloseTo(box.max[k]!, 4))
+      })
+      const trims = scene.children.filter((o) => o.userData.trim)
+      expect(trims).toHaveLength(textures ? 1 : 0)
+      for (const t of trims) expect(boxInstances.some((inst) => inst.mesh === t)).toBe(false)
+    }
   })
   it('the ground is the solid plane y = bounds.min.y, every box is solid whatever its material, and actors are clamped inside bounds (C8)', () => {
     const high = arena()

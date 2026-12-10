@@ -1,5 +1,5 @@
 // Full scenes for the render tests (BL-41, BL-88, BL-102): the world with its figures, bullet holes and first-person gun, as the game draws it.
-import type * as THREE from 'three'
+import * as THREE from 'three'
 import { longshore } from '../map/longshore'
 import type { MapData } from '../map/map'
 import { saltworks } from '../map/saltworks'
@@ -10,6 +10,27 @@ import { createActorViews } from '../render/actors'
 import { createDecals } from '../render/decals'
 import { buildScene } from '../render/scene'
 import { createViewGun } from '../render/viewgun'
+import { type FigureDetail, WORLD_MATERIALS, type WorldTextures } from '../render/world'
+
+/** A set of 1 x 1 data textures in the place of the 15 files (BL-105), so a scene can be built textured without a network or a file. */
+export function stubTextures(): WorldTextures {
+  const t = (): THREE.Texture => {
+    const texture = new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1)
+    texture.needsUpdate = true
+    return texture
+  }
+  return Object.fromEntries(WORLD_MATERIALS.map((m) => [m, { diff: t(), nor: t(), arm: t() }])) as WorldTextures
+}
+
+/** A set of five 1 x 1 data textures in the place of the figure detail files (BL-107), so a figure can be built with detail on without a network or a file. */
+export function stubDetail(): FigureDetail {
+  const t = (): THREE.Texture => {
+    const texture = new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1)
+    texture.needsUpdate = true
+    return texture
+  }
+  return { fab: t(), web: t(), lea: t(), poly: t(), met: t() }
+}
 
 /** Draw calls the BL-88 way: visible Mesh and InstancedMesh objects (main pass) plus the visible ones that cast shadows (shadow pass); not renderer.info. */
 export function tally(scene: THREE.Scene): { main: number; shadow: number } {
@@ -27,8 +48,8 @@ export function tally(scene: THREE.Scene): { main: number; shadow: number } {
 export const EFFECTS_BUDGET = 12 + 8 + 10
 
 /** A map's scene with 64 bullet holes (the maximum), the first-person gun and `figures` figures, 8 meshes each. */
-export function fullScene(map: MapData, figures: number) {
-  const { scene, boxInstances } = buildScene(map)
+export function fullScene(map: MapData, figures: number, textures: WorldTextures | null = null) {
+  const { scene, boxInstances } = buildScene(map, textures)
   const state = createState(map, { mode: 'tdm', difficulty: 'regular', seed: 1 })
   if (map === saltworks) spawnBots(state, createBotBrains(1), saltworks)
   else for (let i = 0; i < figures; i++) state.bots.push(createActor(2 + i, i % 2 ? 'A' : 'B', map.spawns[i]!.pos, 0))
@@ -44,5 +65,5 @@ export function fullScene(map: MapData, figures: number) {
   return { map, scene, boxInstances, state, actors, decals, viewGun }
 }
 
-export const saltworksScene = () => fullScene(saltworks, 11)
-export const longshoreScene = () => fullScene(longshore, 15)
+export const saltworksScene = (textures: WorldTextures | null = null) => fullScene(saltworks, 11, textures)
+export const longshoreScene = (textures: WorldTextures | null = null) => fullScene(longshore, 15, textures)

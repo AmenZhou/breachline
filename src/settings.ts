@@ -24,8 +24,11 @@ export const radiansPerPixel = (sensitivity: number): number =>
 /** Horizontal FOV while aimed: the setting divided by the gun's zoom (BL-76). The zoomed value is not clamped to the setting range. */
 export const adsFov = (fov: number, zoom: number): number => clampFov(fov) / zoom
 
-/** Horizontal FOV in degrees (divided by an ADS `zoom`) to the vertical FOV three.js wants, from the aspect ratio. */
+/** Widest aspect the horizontal FOV setting is measured at; a wider window keeps this vertical FOV and sees more at the sides (C3). */
+const MAX_FOV_ASPECT = 16 / 9
+
+/** Horizontal FOV in degrees (divided by an ADS `zoom`) to the vertical FOV three.js wants, from the aspect ratio (capped at 16:9). */
 export function verticalFov(horizontalDeg: number, aspect: number, zoom = 1): number {
   const h = (adsFov(horizontalDeg, zoom) * Math.PI) / 180
-  return (2 * Math.atan(Math.tan(h / 2) / aspect) * 180) / Math.PI
+  return (2 * Math.atan(Math.tan(h / 2) / Math.min(aspect, MAX_FOV_ASPECT)) * 180) / Math.PI
 }

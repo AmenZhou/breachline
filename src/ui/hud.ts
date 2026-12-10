@@ -120,7 +120,7 @@ export function createHud(doc: Document, map: MapData, parent: HTMLElement = doc
   let lastPlayer: Actor | null = null
 
   const updateHealth = (player: Actor, dtMs: number): void => {
-    const hp = player.alive ? Math.max(0, player.hp) : 0
+    const hp = player.alive && Number.isFinite(player.hp) ? Math.min(HEALTH.max, Math.max(0, player.hp)) : 0 // a non-finite hp reads as 0 (BL-77)
     if (player !== lastPlayer) {
       // a new match has a new player object: its first frame is not a gain over the last frame of the old one
       lastPlayer = player
@@ -138,7 +138,10 @@ export function createHud(doc: Document, map: MapData, parent: HTMLElement = doc
     prevHp = hp
     prevAlive = player.alive
     healthBar.style.width = `${(hp / HEALTH.max) * 100}%`
-    healthValue.textContent = String(Math.round(hp))
+    // a dead player's bar stays visible: an amber frame and the word Dead (BL-77)
+    healthValue.textContent = player.alive ? String(Math.round(hp)) : 'Dead'
+    health.style.border = player.alive ? '1px solid #000' : '2px solid #e0a030'
+    healthBar.classList.toggle('health-dead', !player.alive)
     const low = hp < HEALTH_BAR.lowHp
     healthBar.classList.toggle('health-low', low)
     healthBar.classList.toggle('health-damage', damageMs > 0)

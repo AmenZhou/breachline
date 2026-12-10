@@ -1,21 +1,24 @@
-// Soldiers as blocky, detailed humanoid figures in team colours (BL-98, BL-88, BL-31, BL-40). Reads state only; the swing phase
-// of each figure lives here, not in the sim. Eight meshes per figure: body, armL, armR, thighL, thighR, shinL, shinR, gun, on
-// plain pivot groups (hips, knees, shoulders), with ONE vertex-coloured material per figure so the death fade (BL-40) works.
-// A dead soldier falls over and fades out; no blood, no pieces. Drawing only: the hit box and zones are the sim's.
+// Soldiers as real-looking figures in plain sand gear with the team colour on two armbands, a chest patch and a back panel (BL-98, BL-103,
+// BL-104, BL-88, BL-31, BL-40). Reads state only; the swing phase of each figure lives here, not in the sim. Eight meshes per figure:
+// body, armL, armR, thighL, thighR, shinL, shinR, gun, on plain pivot groups (hips, knees, shoulders), with ONE patched standard material per
+// figure (surface.ts) so the death fade (BL-40) works. Each part has a near geometry (soldier.ts, the round-3 soldier) and a far one (farfigure.ts,
+// today's, BL-103); a figure swaps between them by its distance from the player. A dead soldier falls over and fades out; no blood, no pieces.
+// Drawing only: the hit box and zones are the sim's.
 import * as THREE from 'three'
 import { bodyAlpha, fallProgress } from '../sim/selectors'
 import type { Actor, SimState, Team } from '../sim/state'
 import { TICK_RATE } from '../sim/tuning'
-import { box, frustum, limb, merge, paint } from './geo'
-import { GUN_TOKENS, gunClassOf, gunGeometry } from './guns'
+import { farArm, farBody, farShin, farThigh } from './farfigure'
+import { type GunLod, gunClassOf, gunGeometry } from './guns'
+import { nearArm, nearBody, nearShin, nearThigh } from './soldier'
+import { detailUniform, figureMaterial } from './surface'
+import { GUN_MOUNT, NEUTRAL_TOKENS, TEAM_TOKENS } from './tokens'
+import type { FigureDetail } from './world'
 
-/** Team colour tokens (BL-73): Meridian blue-grey, Ashfall orange. On the vest and both sleeves only. */
-export const TEAM_TOKENS: Record<Team, number> = { A: 0x5b8db8, B: 0xd9822b }
-/** Neutral colour tokens (BL-102 lifted; the owner may change them at PLAYTEST). Helmet, boots, gloves, gear and gun carry no team colour. */
-export const NEUTRAL_TOKENS = { trousers: 0x555d63, helmet: 0x5f6a58, gear: 0x434a50, boots: 0x3a4146, gloves: 0x7a6e5a, visor: 0x101820, gun: GUN_TOKENS.body } as const
-const N = NEUTRAL_TOKENS
+export { GUN_MOUNT, NEUTRAL_TOKENS, TEAM_TOKENS }
 
 export type Pose = 'idle' | 'walk' | 'sprint' | 'crouch' | 'dead'
+export type Lod = GunLod
 
 const WALK_SPEED = 0.5 // m/s from which a figure walks
 const STRIDE = 1.5 // m per swing cycle
@@ -23,7 +26,11 @@ const HIP = 0.9 // hip height standing; the upper body pivots here
 const THIGH = 0.44 // hip to knee
 const SHOULDER_X = 0.165
 const SHOULDER_Y = 1.47
-const GUN_AT: [number, number, number] = [0, 0.2, -0.05] // hip-local (figure y 1.10), BL-99
+
+/** Switch distances of the far version (BL-103): near below 14.5 m, far above 15.5 m, a new figure near at 15 m or less. */
+const LOD_NEAR_BELOW = 14.5
+const LOD_FAR_ABOVE = 15.5
+const LOD_START = 15
 
 const CROUCH_DROP = 0.45 // rig lowered, hip at y 0.45
 const CROUCH_BACK = 0.2 // the crouched figure sits back
@@ -44,86 +51,19 @@ export function actorPose(a: Actor): Pose {
   return fast ? 'walk' : 'idle'
 }
 
-// ---- geometry, built once and shared by every figure ------------------------------------------------------------------
+// ---- geometry, built once per team (or side) and level of detail and shared by every figure ---------------------------------------
 
 const cached = <K, V>(m: Map<K, V>, k: K, make: () => V): V => m.get(k) ?? (m.set(k, make()), m.get(k)!)
-
-/** Helmet, visor, neck, vest, pouches, belt, pelvis and backpack in figure coordinates (feet at y 0, facing -z). */
-function bodyGeometry(team: Team): THREE.BufferGeometry {
-  const T = TEAM_TOKENS[team]
-  const helmet = new THREE.SphereGeometry(0.125, 8, 6).scale(1, 1, 1.08).translate(0, 1.675, 0) // 80 triangles, 0.25 x 0.25 x 0.27
-  return merge([
-    paint(helmet, N.helmet),
-    box([-0.11, 0.11, 1.64, 1.68, -0.135, -0.175], N.helmet), // front brim, 0.04 m beyond the shell
-    box([-0.1, 0.1, 1.59, 1.64, -0.1, -0.15], N.visor), // dark visor strip under the brim: the face direction cue
-    box([-0.045, 0.045, 1.47, 1.56, -0.04, 0.04], N.helmet), // neck
-    frustum(0.28, 0.24, 0.23, 0.22, 1.01, 1.47, 0, 0, T), // vest
-    box([-0.07, 0.07, 1.47, 1.51, -0.06, 0.06], T), // collar
-    box([-0.17, -0.09, 1.46, 1.5, -0.07, 0.07], T), // shoulder pads
-    box([0.09, 0.17, 1.46, 1.5, -0.07, 0.07], T),
-    box([-0.11, 0.11, 1.0, 1.46, 0.12, 0.14], T), // back plate
-    box([-0.12, -0.02, 1.12, 1.27, -0.12, -0.17], N.gear), // two magazine pouches
-    box([0.02, 0.12, 1.12, 1.27, -0.12, -0.17], N.gear),
-    box([0.04, 0.18, 0.94, 1.12, -0.1, -0.15], N.gear), // flap pouch on the belt
-    box([-0.16, 0.16, 0.9, 1.04, -0.1, 0.1], N.gear), // belt and pelvis
-    box([-0.15, 0.15, 1.05, 1.4, 0.12, 0.26], N.gear), // backpack
-  ])
-}
-
-/**
- * One baked arm, in coordinates of the shoulder pivot: upper arm 0.30 to the elbow, forearm 0.27, glove 0.12 beyond it. The
- * elbow is fixed (interior angle about 95 degrees) and the glove ends at the gun. `sx` is +1 for the right arm.
- */
-function armGeometry(team: Team, sx: 1 | -1): THREE.BufferGeometry {
-  const T = TEAM_TOKENS[team]
-  const tip = new THREE.Vector3(-0.095, -0.47, -0.2) // aim of the forearm, right arm; the two gloves end at |x| 0.07
-  // The elbow is just inside the shoulder line (x -0.02, the shoulder start is at -0.012, so the sleeves stay inside the 0.42 m shoulder width), 0.30 from the
-  // shoulder and 0.39 from the aim: the lower of the two points where a circle round the shoulder meets the sphere round the tip.
-  const ex = -0.02
-  const r1 = Math.sqrt(0.3 * 0.3 - ex * ex)
-  const m2 = r1 * r1 - (0.39 * 0.39 - (ex - tip.x) ** 2) + tip.y * tip.y + tip.z * tip.z
-  const spread = Math.acos(m2 / (2 * r1 * Math.hypot(tip.y, tip.z)))
-  const base = Math.atan2(tip.z, tip.y)
-  const at = (f: number): THREE.Vector3 => new THREE.Vector3(ex, r1 * Math.cos(f), r1 * Math.sin(f))
-  const elbow = [at(base + spread), at(base - spread)].sort((u, v) => u.y - v.y)[0]!
-  const fore = tip.clone().sub(elbow).normalize()
-  const wrist = elbow.clone().add(fore.clone().multiplyScalar(0.27))
-  const glove = wrist.clone().add(fore.clone().add(new THREE.Vector3(0, -0.5, 0)).normalize().multiplyScalar(0.12)) // the hand tilts down over the grip
-  const mirror = (v: THREE.Vector3): THREE.Vector3 => new THREE.Vector3(v.x * sx, v.y, v.z) // mirror by building the points, never by a negative scale
-  const [s, e, w, t] = [mirror(new THREE.Vector3(-0.012, 0, 0)), mirror(elbow), mirror(wrist), mirror(glove)]
-  return merge([
-    limb(s, e, 0.08, 0.085, T), // upper arm (sleeve)
-    limb(e, w, 0.075, 0.075, T), // forearm (sleeve)
-    limb(w, t, 0.085, 0.07, N.gloves), // glove
-    box([e.x - 0.04, e.x + 0.04, e.y - 0.04, e.y + 0.04, e.z - 0.04, e.z + 0.04], T), // elbow pad (sleeve)
-  ])
-}
-
-/** Thigh in hip-pivot coordinates (hip to knee 0.44, 0.18 wide x 0.16 deep) with a pocket 0.04 proud on the outside. */
-function thighGeometry(sx: 1 | -1): THREE.BufferGeometry {
-  return merge([box([-0.09, 0.09, -THIGH, 0, -0.08, 0.08], N.trousers), box([sx * 0.09, sx * 0.13, -0.26, -0.08, -0.05, 0.05], N.trousers)])
-}
-
-/** Shin and boot in knee-pivot coordinates (knee to sole 0.46): shaft, knee pad, boot 0.28 long (0.20 ahead of the ankle), sole, toe cap. */
-function shinGeometry(): THREE.BufferGeometry {
-  return merge([
-    frustum(0.14, 0.14, 0.13, 0.13, -0.3, 0, 0, 0, N.trousers),
-    box([-0.05, 0.05, -0.09, 0.01, -0.07, -0.09], N.trousers), // knee pad, 0.02 proud
-    box([-0.05, 0.05, -0.43, -0.26, -0.2, 0.08], N.boots), // boot
-    box([-0.05, 0.05, -0.46, -0.43, -0.2, 0.08], N.boots), // sole
-    box([-0.055, 0.055, -0.43, -0.35, -0.2, -0.13], N.boots), // toe cap
-  ])
-}
-
-const bodies = new Map<Team, THREE.BufferGeometry>()
+const bodies = new Map<string, THREE.BufferGeometry>()
 const arms = new Map<string, THREE.BufferGeometry>()
-const thighs = new Map<number, THREE.BufferGeometry>()
-const shins = new Map<number, THREE.BufferGeometry>()
+const thighs = new Map<string, THREE.BufferGeometry>()
+const shins = new Map<string, THREE.BufferGeometry>()
 const geo = {
-  body: (t: Team) => cached(bodies, t, () => bodyGeometry(t)),
-  arm: (t: Team, sx: 1 | -1) => cached(arms, `${t}${sx}`, () => armGeometry(t, sx)),
-  thigh: (sx: 1 | -1) => cached(thighs, sx, () => thighGeometry(sx)),
-  shin: (sx: 1 | -1) => cached(shins, sx, shinGeometry),
+  body: (t: Team, l: Lod) => cached(bodies, `${t}${l}`, () => (l === 'near' ? nearBody(t) : farBody(t))),
+  arm: (t: Team, sx: 1 | -1, l: Lod) => cached(arms, `${t}${sx}${l}`, () => (l === 'near' ? nearArm(t, sx) : farArm(t, sx))),
+  thigh: (sx: 1 | -1, l: Lod) => cached(thighs, `${sx}${l}`, () => (l === 'near' ? nearThigh(sx) : farThigh(sx))),
+  // left and right shins are separate cached copies (BL-98 asks for them): the near ones are built mirrored by their vertices, the far ones are one shape
+  shin: (sx: 1 | -1, l: Lod) => cached(shins, `${sx}${l}`, () => (l === 'near' ? nearShin(sx) : farShin())),
 }
 
 // ---- views ---------------------------------------------------------------------------------------------------------------
@@ -139,7 +79,11 @@ interface View {
   knee: [THREE.Group, THREE.Group]
   shoulder: [THREE.Group, THREE.Group]
   parts: Record<PartName, THREE.Mesh>
-  material: THREE.MeshLambertMaterial
+  material: THREE.MeshStandardMaterial
+  detail: FigureDetail | null
+  team: Team
+  lod: Lod
+  wasAlive: boolean
 }
 
 export interface ActorViews {
@@ -148,12 +92,31 @@ export interface ActorViews {
   update(state: SimState, dtSec?: number): void
   /** Swing phase of an actor in cycles (0 for an actor never seen walking). */
   swingPhase(id: number): number
+  /** Puts a new environment map on every figure material (after a lost WebGL context, BL-104). */
+  setEnvMap(envMap: THREE.Texture | null): void
 }
 
-function create(id: number, team: Team): View {
-  const material = new THREE.MeshLambertMaterial({ vertexColors: true })
-  const mesh = (name: PartName, g: THREE.BufferGeometry): THREE.Mesh => {
-    const o = new THREE.Mesh(g, material)
+/** The geometries of the seven body parts at a level of detail; the gun is set every update. */
+function setLod(v: View, lod: Lod): void {
+  v.lod = lod
+  const set: [PartName, THREE.BufferGeometry][] = [
+    ['body', geo.body(v.team, lod)],
+    ['armL', geo.arm(v.team, -1, lod)],
+    ['armR', geo.arm(v.team, 1, lod)],
+    ['thighL', geo.thigh(-1, lod)],
+    ['thighR', geo.thigh(1, lod)],
+    ['shinL', geo.shin(-1, lod)],
+    ['shinR', geo.shin(1, lod)],
+  ]
+  for (const [name, g] of set) v.parts[name].geometry = g
+  for (const m of Object.values(v.parts)) m.userData.lod = lod
+  detailUniform(v.material).value = lod === 'near' && v.detail !== null ? 1 : 0 // the detail normals are drawn on near figures only (BL-107)
+}
+
+function create(id: number, team: Team, lod: Lod, envMap: THREE.Texture | null, detail: FigureDetail | null): View {
+  const material = figureMaterial(team, envMap, detail)
+  const mesh = (name: PartName): THREE.Mesh => {
+    const o = new THREE.Mesh(new THREE.BufferGeometry(), material)
     o.name = name
     return o
   }
@@ -164,18 +127,18 @@ function create(id: number, team: Team): View {
     return g
   }
   const parts: Record<PartName, THREE.Mesh> = {
-    body: mesh('body', geo.body(team)),
-    armL: mesh('armL', geo.arm(team, -1)),
-    armR: mesh('armR', geo.arm(team, 1)),
-    thighL: mesh('thighL', geo.thigh(-1)),
-    thighR: mesh('thighR', geo.thigh(1)),
-    shinL: mesh('shinL', geo.shin(-1)),
-    shinR: mesh('shinR', geo.shin(1)),
-    gun: mesh('gun', gunGeometry('rifle')),
+    body: mesh('body'),
+    armL: mesh('armL'),
+    armR: mesh('armR'),
+    thighL: mesh('thighL'),
+    thighR: mesh('thighR'),
+    shinL: mesh('shinL'),
+    shinR: mesh('shinR'),
+    gun: mesh('gun'),
   }
   // the upper group's origin is the hip; the body geometry is in figure coordinates, so it is moved down by the hip height
   parts.body.position.y = -HIP
-  parts.gun.position.set(...GUN_AT)
+  parts.gun.rotation.order = 'YXZ'
   const shoulder: View['shoulder'] = [pivot('shoulderL', -SHOULDER_X, SHOULDER_Y - HIP), pivot('shoulderR', SHOULDER_X, SHOULDER_Y - HIP)]
   shoulder[0].add(parts.armL)
   shoulder[1].add(parts.armR)
@@ -197,7 +160,9 @@ function create(id: number, team: Team): View {
   const root = new THREE.Group()
   root.add(tilt)
   root.userData.actorId = id
-  return { root, tilt, rig, upper, hip, knee, shoulder, parts, material }
+  const v: View = { root, tilt, rig, upper, hip, knee, shoulder, parts, material, detail, team, lod, wasAlive: true }
+  setLod(v, lod)
+  return v
 }
 
 /** Knee bend (rad, never below 0) of a leg whose swing sine is `s`: a small bend while it is forward, a big one while it is back. */
@@ -205,22 +170,34 @@ function kneeBend(s: number, back: number): number {
   return s >= 0 ? KNEE_FRONT.base + KNEE_FRONT.gain * s : back * -s
 }
 
-export function createActorViews(): ActorViews {
+export function createActorViews(envMap: THREE.Texture | null = null, detail: FigureDetail | null = null): ActorViews {
   const group = new THREE.Group()
   const views = new Map<number, View>()
   const phases = new Map<number, number>()
+  let env = envMap
 
   return {
     group,
     swingPhase: (id) => phases.get(id) ?? 0,
+    setEnvMap(map) {
+      env = map
+      for (const v of views.values()) v.material.envMap = map
+    },
     update(state, dtSec = 0) {
       for (const a of state.bots) {
+        // level of detail (BL-103): the 3D distance from the player, always measured from `state.player.pos`
+        const dist = Math.hypot(a.pos[0] - state.player.pos[0], a.pos[1] - state.player.pos[1], a.pos[2] - state.player.pos[2])
         let v = views.get(a.id)
         if (!v) {
-          v = create(a.id, a.team)
+          v = create(a.id, a.team, dist <= LOD_START ? 'near' : 'far', env, detail)
           views.set(a.id, v)
           group.add(v.root)
+        } else if (a.alive) {
+          // a figure that was dead picks its level fresh (the start rule); a living one keeps it between 14.5 and 15.5 m; a dead one keeps the level it died with
+          const level: Lod = !v.wasAlive ? (dist <= LOD_START ? 'near' : 'far') : dist > LOD_FAR_ABOVE ? 'far' : dist < LOD_NEAR_BELOW ? 'near' : v.lod
+          if (level !== v.lod) setLod(v, level)
         }
+        v.wasAlive = a.alive
         const alpha = bodyAlpha(state, a.id)
         v.root.visible = alpha > 0
         if (alpha <= 0) continue
@@ -253,8 +230,15 @@ export function createActorViews(): ActorViews {
         }
 
         const gunClass = gunClassOf(a.weapon)
-        v.parts.gun.userData.gunClass = gunClass
-        v.parts.gun.geometry = gunGeometry(gunClass)
+        const gun = v.parts.gun
+        if (gun.userData.gunClass !== gunClass || gun.userData.gunLod !== v.lod) { // only when the class or the level changed
+          const mount = GUN_MOUNT[gunClass]
+          gun.userData.gunClass = gunClass
+          gun.userData.gunLod = v.lod
+          gun.geometry = gunGeometry(gunClass, v.lod)
+          gun.position.set(...mount.pos)
+          gun.rotation.set(mount.pitch, mount.yaw, 0, 'YXZ')
+        }
       }
     },
   }

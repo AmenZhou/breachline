@@ -412,7 +412,7 @@ describe('health bar (BL-77)', () => {
     s.state.player.hp = 0
     s.state.player.alive = false
     hud.update(s.state, [], FRAME)
-    expect(q('health-value').textContent).toBe('0')
+    expect(q('health-value').textContent).toBe('Dead') // the 0 is shown as Dead since the 2026-12-09 decision
     expect(width()).toBe(0)
     for (let i = 0; i < 30; i++) hud.update(s.state, [], FRAME) // the death cue is over
     s.state.player.hp = 100
@@ -421,6 +421,61 @@ describe('health bar (BL-77)', () => {
     expect(q('health-value').textContent).toBe('100')
     expect(has('health-regen')).toBe(false)
     expect(has('health-damage')).toBe(false)
+  })
+  /** The frame's border as the style holds it, with the colour in any notation reduced to lower-case hex. */
+  const frameBorder = (): string => {
+    const b = q('health').style.border.toLowerCase()
+    return b.includes('rgb(224, 160, 48)') ? b.replace('rgb(224, 160, 48)', '#e0a030') : b
+  }
+  it("a dead player's health bar carries health-dead, keeps its frame visible, shows the text Dead and a 0% fill; after respawn health-dead is removed and the text is 100", () => {
+    const s = world()
+    expect(has('health-dead')).toBe(false)
+    s.state.player.hp = 0
+    s.state.player.alive = false
+    hud.update(s.state, [], FRAME)
+    expect(has('health-dead')).toBe(true)
+    expect(q('health').style.display).not.toBe('none')
+    expect(frameBorder()).toContain('2px')
+    expect(frameBorder()).toContain('#e0a030')
+    expect(q('health-value').textContent).toBe('Dead')
+    expect(Math.abs(width())).toBeLessThanOrEqual(0.01)
+    s.state.player.hp = 100
+    s.state.player.alive = true
+    hud.update(s.state, [], FRAME)
+    expect(has('health-dead')).toBe(false)
+    expect(q('health-value').textContent).toBe('100')
+  })
+  it('a NaN or undefined hp shows 0 or Dead with a numeric fill between 0 and 100, never the text NaN', () => {
+    const s = world()
+    for (const bad of [NaN, undefined, Infinity] as unknown as number[]) {
+      s.state.player.hp = bad
+      hud.update(s.state, [], FRAME)
+      expect(['0', 'Dead']).toContain(q('health-value').textContent)
+      expect(width()).toBeGreaterThanOrEqual(0)
+      expect(width()).toBeLessThanOrEqual(100)
+    }
+  })
+  it('the health bar never goes blank: in every state of a scripted match (full, hit, regen, low, dead, respawn) the fill is a percent from 0 to 100, the text is a whole number or Dead, and the frame has display block', () => {
+    const s = world()
+    const steps: [string, () => void][] = [
+      ['full', () => {}],
+      ['hit', () => hurt(s, 40)],
+      ['regen', () => tickHud(s, 250)],
+      ['low', () => { s.state.player.hp = 20 }],
+      ['dead', () => { s.state.player.hp = 0; s.state.player.alive = false }],
+      ['respawn', () => { s.state.player.hp = 100; s.state.player.alive = true }],
+    ]
+    for (const [name, act] of steps) {
+      act()
+      hud.update(s.state, [], FRAME)
+      const text = q('health-value').textContent ?? ''
+      expect(width(), name).toBeGreaterThanOrEqual(0)
+      expect(width(), name).toBeLessThanOrEqual(100)
+      expect(text === 'Dead' || /^\d+$/.test(text), `${name}: text ${text}`).toBe(true)
+      const frame = q('health')
+      expect(frame.ownerDocument.defaultView!.getComputedStyle(frame).display, name).toBe('block')
+      if (name === 'dead') expect(text).toBe('Dead')
+    }
   })
   it('a new match (tick 0, hp 100) after one that ended at 40 hp does not flash health-regen', () => {
     const s = world()
@@ -612,6 +667,41 @@ describe('map box and radar (BL-95, BL-96)', () => {
     state.player.pos = [state.player.pos[0], 3.6, state.player.pos[2]]
     hud.update(state, [], 16)
     expect(q('mapbox-floor').textContent).toBe('Floor 2')
+  })
+  it('the map box canvas attributes are 240 by 180 and equal its CSS width and height', () => {
+    const c = q('mapbox') as HTMLCanvasElement
+    expect([c.width, c.height]).toEqual([240, 180])
+    expect([c.style.width, c.style.height]).toEqual(['240px', '180px'])
+  })
+  it("a map with bounds from (10, 5) to (110, 55) and a 2:1 aspect is drawn letterboxed: every filled pixel of the base layer lies inside 0..240 by 0..180 and a box at the map's min corner is drawn at (0, 0)", () => {
+    const map = {
+      ...saltworks,
+      bounds: { min: [10, 0, 5], max: [110, 10, 55] },
+      boxes: [
+        { min: [10, 0, 5], max: [20, 3, 15], material: 'concrete' },
+        { min: [100, 0, 45], max: [110, 3, 55], material: 'concrete' },
+      ],
+      capturePoints: [],
+    } as unknown as typeof saltworks
+    const rects: number[][] = []
+    const spy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
+      const base = !this.dataset.test // the base layer is the canvas the HUD makes without a data-test
+      return new Proxy({}, { get: (_t, name) => (...args: number[]) => (base && name === 'fillRect' ? rects.push(args) : 0), set: () => true }) as unknown as CanvasRenderingContext2D
+    } as never)
+    document.body.innerHTML = ''
+    state.phase = 'live'
+    createHud(document, map).update(state, [], 16)
+    spy.mockRestore()
+    expect(rects.length).toBe(3) // the ground and the two boxes
+    for (const [x, y, w, h] of rects) {
+      expect(x!).toBeGreaterThanOrEqual(0)
+      expect(y!).toBeGreaterThanOrEqual(0)
+      expect(x! + w!).toBeLessThanOrEqual(240 + 1e-9)
+      expect(y! + h!).toBeLessThanOrEqual(180 + 1e-9)
+    }
+    expect(rects[1]!.slice(0, 2)).toEqual([0, 0]) // the box at the min corner
+    expect(rects[2]![0]! + rects[2]![2]!).toBeCloseTo(240, 6) // the far box ends at the box edge: k = 2.4
+    expect(rects[2]![1]! + rects[2]![3]!).toBeCloseTo(120, 6)
   })
   it('the map box draws the capture points from map.capturePoints in Control only, and its node is kept with display none when hidden', () => {
     expect(saltworks.capturePoints.length).toBeGreaterThan(0)
