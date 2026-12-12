@@ -1,6 +1,8 @@
-// Missiles in flight and blasts (BL-83, BL-84). Reads state and events only; never writes the sim.
+// Missiles in flight and blasts (BL-83, BL-84). Reads state and events only; never writes the sim. The one growing sphere is today's blast: it is drawn with
+// FX.enabled false (H6); with it true the layered explosion of fx.ts replaces it.
 import * as THREE from 'three'
 import type { SimEvent, SimState } from '../sim/state'
+import { FX } from './fx'
 
 /** Blast picture: a translucent sphere that grows and fades, drawn for any `explosion` event (original look, no debris, no gore). */
 export const BLAST = { life: 0.4, radius: 3.5, max: 8 } as const
@@ -56,7 +58,7 @@ export function createEffects(): Effects {
         missiles.delete(id)
       }
       for (const ev of events) {
-        if (ev.type !== 'explosion' || !ev.pos) continue
+        if (ev.type !== 'explosion' || !ev.pos || FX.enabled) continue // with FX on the layered blast of fx.ts is drawn instead (BL-113)
         const mesh = new THREE.Mesh(blastGeo, new THREE.MeshBasicMaterial({ color: 0xffb347, transparent: true, opacity: 0.8, depthWrite: false }))
         mesh.name = 'blast'
         mesh.position.set(ev.pos[0], ev.pos[1], ev.pos[2])

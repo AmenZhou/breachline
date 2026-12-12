@@ -6,12 +6,12 @@ import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { longshore } from '../map/longshore'
 import { segmentClear } from '../sim/raycast'
-import { cie76, cie76Rgb, lin, lit, litHex, NORMALS, srgb, type V3 } from '../testing/colour'
+import { cie76, cie76Rgb, lin, lit, litHex, NEW_RIG, normalsOf, OLD_RIG, srgb, type V3 } from '../testing/colour'
 import { root } from '../testing/files'
 import { WORLD_PAGE_LIB } from '../testing/worldpage'
 import { TEAM_TOKENS } from './actors'
 import { LOOK } from './look'
-import { WORLD, WORLD_MATERIALS } from './world'
+import { WORLD, WORLD_MATERIALS, type WorldMaterial } from './world'
 
 type Route = { request(): { url(): string }; fulfill(o: object): Promise<void>; abort(): Promise<void> }
 
@@ -206,6 +206,36 @@ window.ready = true
       })()`)) as number
       expect(errors).toEqual([])
       expect(after, 'no program compiled in play').toBe(setup.programs)
+    })
+  }, 180_000)
+
+  it('no program compiles in play when a first flash, tracer, particle, casing, hole and blast appear', async () => {
+    await inBrowser(RENDERER_PAGE, async (page, errors) => {
+      const programs = (await page.evaluate('window.r.three.info.programs.length')) as number
+      const r = (await page.evaluate(`(() => {
+        for (let i = 0; i < 3; i++) window.frame()
+        const s = window.state
+        const [x, , z] = s.player.pos
+        const ahead = (m, y) => [x - Math.sin(s.player.yaw) * m, y, z - Math.cos(s.player.yaw) * m]
+        const bot = s.bots[0]
+        bot.pos = ahead(6, s.player.pos[1])
+        window.frame()
+        // a shot of the player (the gun's flash, a casing, a tracer), a shot of a bot in view (its flash and tracer), a hit on a box (a hole and particles),
+        // a hit on a soldier (the cloth puff), a blast (billboards, sparks, a scorch), then a few frames more
+        window.frame([
+          { type: 'shot', tick: s.tick, actorId: s.player.id, pos: [x, 1.65, z], weapon: 'kestrel', suppressed: false },
+          { type: 'shot', tick: s.tick, actorId: bot.id, pos: bot.pos, weapon: 'kestrel', suppressed: false },
+          { type: 'hit', tick: s.tick, actorId: s.player.id, pos: ahead(8, 1), normal: [0, 1, 0], weapon: 'kestrel' },
+          { type: 'hit', tick: s.tick, actorId: s.player.id, targetId: bot.id, zone: 'body', pos: bot.pos, weapon: 'kestrel', damage: 20 },
+          { type: 'explosion', tick: s.tick, actorId: s.player.id, pos: ahead(10, 1), weapon: 'petrel' },
+        ])
+        const seen = { flashes: window.r.scene.getObjectByName('flashes').count, tracers: window.r.scene.getObjectByName('tracers').count, particles: window.r.scene.getObjectByName('particles').geometry.drawRange.count, casings: window.r.scene.getObjectByName('casings').count, holes: window.r.scene.getObjectByName('holes').count, blasts: window.r.scene.getObjectByName('blasts').count }
+        for (let i = 0; i < 4; i++) window.frame()
+        return { seen, programs: window.r.three.info.programs.length }
+      })()`)) as { seen: Record<string, number>; programs: number }
+      expect(errors).toEqual([])
+      for (const [k, v] of Object.entries(r.seen)) expect(v, `${k} appeared`).toBeGreaterThan(0)
+      expect(r.programs, 'no program compiled in play').toBe(programs)
     })
   }, 180_000)
 
@@ -588,14 +618,60 @@ describe('the textured world in a headless browser (BL-105)', () => {
     })
   }, 180_000)
 
-  it('the open-ground mean colour in a top-down view of Longshore at (12, 80) from 5 m is within 6 CIE76 of the procedural ground\'s (now 1.8)', async () => {
+  it('the means test and the repeat metric run for the new sets: asphalt at most 3.0 (the ground limit; prototype value not measured), plaster and brick at most 2.0 (the concrete limit)', async () => {
+    await inBrowser(worldPage(), async (page, errors) => {
+      // the means: the linear mean of each decoded diffuse map equals WORLD's mean within 0.5 %, and the mean of the factor f is 1 within 1 % per channel
+      for (const name of ['brick', 'plaster', 'asphalt', 'apron'] as const) {
+        const r = await run<{ mean: number[]; factorMean: number[] }>(page, `window.factors('${name}')`)
+        const want = WORLD.materials[name].mean
+        r.mean.forEach((v, k) => expect(Math.abs(v / want[k]! - 1), `${name} mean ${'rgb'[k]}: ${v} against ${want[k]}`).toBeLessThanOrEqual(0.005))
+        r.factorMean.forEach((v, k) => expect(Math.abs(v - 1), `${name} mean of f ${'rgb'[k]}: ${v}`).toBeLessThanOrEqual(0.01))
+      }
+      // the periods other than the tile (and its halves and doubles): the same fractions of the tile as the BL-105 lines (the wall from 1.8 to 5.0 m of 3.2, the ground from 0.55 to 1.7 tiles)
+      const wallPeriods = (tile: number): number[] => {
+        const out: number[] = []
+        for (let k = 1.8 / 3.2; k <= 5.0 / 3.2 + 1e-9; k += 0.0731 / 3.2) if (Math.abs(k - 1) >= 0.25 / 3.2 && Math.abs(k - 0.5) >= 0.25 / 3.2 && Math.abs(k - 2) >= 0.25 / 3.2) out.push(k * tile)
+        return out
+      }
+      const results: Record<string, number> = {}
+      // the wall: a 50 m box of the new wall kind seen frontally from 70 m, 1600 x 300 pixels
+      for (const kind of ['brick', 'plaster'] as const) {
+        const wall = await run<{ cols: number[]; u8: number; u52: number }>(page, `(() => {
+          window.shoot({ map: window.mkMap([{ material: 'concrete', min: [5, 0, 15], max: [55, 6, 15.3] }], [60, 12, 100]), w: 1600, h: 300, fov: 11, pos: [30, 3, 85], target: [30, 3, 15], wallKind: '${kind}' })
+          return { cols: window.columns(110, 189), u8: window.projectF([8, 3, 15.3])[0], u52: window.projectF([52, 3, 15.3])[0] }
+        })()`)
+        results[kind] = repeatMetric(wall.cols, wall.u8, wall.u52, WORLD.materials[kind].tile, wallPeriods(WORLD.materials[kind].tile))
+      }
+      // the asphalt: the whole ground is the street zone, seen from above, 60 m across the picture
+      const ground = await run<{ cols: number[]; u8: number; u52: number }>(page, `(() => {
+        const fov = 2 * Math.atan((60 * 300 / 1600 / 2) / 80) * 180 / Math.PI
+        window.shoot({ map: window.mkMap([], [60, 12, 50]), w: 1600, h: 300, fov, pos: [30, 80, 22], target: [30, 0, 22.2], zones: [{ kind: 0, r: [-1, -1, 61, 51] }] })
+        return { cols: window.columns(110, 189), u8: window.projectF([8, 0, 22])[0], u52: window.projectF([52, 0, 22])[0] }
+      })()`)
+      const tile = WORLD.materials.asphalt.tile
+      const groundPeriods: number[] = []
+      for (let k = 0.55; k <= 1.7 + 1e-9; k += 0.0131) if (Math.abs(k - 1) >= 0.15 && Math.abs(k - 0.5) >= 0.1 && Math.abs(k - 2) >= 0.1) groundPeriods.push(k * tile)
+      results.asphalt = repeatMetric(ground.cols, ground.u8, ground.u52, tile, groundPeriods)
+      expect(errors).toEqual([])
+      console.log(`repeat metric of the new sets: brick ${results.brick!.toFixed(2)}, plaster ${results.plaster!.toFixed(2)}, asphalt ${results.asphalt!.toFixed(2)}`)
+      // the proposed limits; they are met with the tile break (WORLD.tileBreak: each block of 3 tiles of a wall kind, 2 tiles of the street zone, looks its texture up at its own offset)
+      console.log(`repeat metric limits: brick 2.0, plaster 2.0, asphalt 3.0; measured ${JSON.stringify(results)}`)
+      expect(results.brick, 'brick wall').toBeLessThanOrEqual(2.0)
+      expect(results.plaster, 'plaster wall').toBeLessThanOrEqual(2.0)
+      expect(results.asphalt, 'asphalt ground').toBeLessThanOrEqual(3.0)
+    })
+  }, 300_000)
+
+  it('the open-ground mean colour in a top-down view of Longshore at (111.5, 29.5) from 5 m is within 6 CIE76 of the procedural ground\'s (now 1.8)', async () => {
+    // BL-111: the spot (12, 80) of BL-105 is in the apron zone now; (111.5, 29.5) is the one open earth of the map that is 6 m clear of every box and every zone
     const page = `import { validateMap } from 'https://breach.local/src/map/map'
 const longshore = validateMap(await (await fetch('https://breach.local/maps/longshore.json')).json())
 window.longshore = longshore`
     await inBrowser(worldPage(page), async (p, errors) => {
       const r = await run<{ textured: number[]; plain: number[] }>(p, `(() => {
-        // 8 m of open ground across the picture: a camera 5 m up with a vertical field of view of 2 atan(4 / 5)
-        const o = { map: window.longshore, w: 256, h: 256, fov: 2 * Math.atan(4 / 5) * 180 / Math.PI, pos: [12, 5, 80], target: [12, 0, 79.9] }
+        // 6 m of open ground across the picture: a camera 5 m up with a vertical field of view of 2 atan(3 / 5)
+        // noSky: the textures only, drawn in BL-102's light like the plain control (the new light of BL-108 would move the colour by itself)
+        const o = { map: window.longshore, w: 256, h: 256, fov: 2 * Math.atan(3 / 5) * 180 / Math.PI, pos: [111.5, 5, 29.5], target: [111.5, 0, 29.4], noSky: true }
         window.shoot(o)
         const textured = window.meanColour()
         window.shoot({ ...o, textured: false })
@@ -608,11 +684,12 @@ window.longshore = longshore`
     })
   }, 180_000)
 
-  it('colour distance, texel band: for every textured material (and, for containers, each of the four instance colours), the texels between the 5th and 95th percentile of factor luminance, times 0.92, 0.74 and 0.68, lit and ACES-mapped by the shared helper (`lit`, `litHex`, `NORMALS` and `cie76` move, with the ACES function and the other helpers they use, from `look.test.ts`, where they are private, into `src/testing/colour.ts`, which today holds only the unlit `cie76Hex`; both `look.test.ts` and `look.browser.test.ts` import them from there; spec review round 3), are at least 6 CIE76 from the lit Meridian and Ashfall vest colours under the same normal (up, sun, shade)', async () => {
-    const bases: Record<string, number[]> = { concrete: [LOOK.palette.concrete], container: LOOK.containers, metal: [LOOK.palette.metal], wood: [LOOK.palette.wood], ground: [LOOK.palette.ground] }
+  /** The texel-band rule of BL-105 for `names`: the lowest distance of every (material, normal, light) is at least 6 CIE76 from the lit team vests. */
+  const texelBand = async (names: readonly WorldMaterial[]): Promise<void> => {
+    const bases: Record<string, number[]> = { concrete: [LOOK.palette.concrete], container: LOOK.containers, metal: [LOOK.palette.metal], wood: [LOOK.palette.wood, LOOK.world.palette.wood!], ground: [LOOK.palette.ground, LOOK.world.zones.asphalt, LOOK.world.zones.apron], brick: [LOOK.world.kinds.brick], plaster: [LOOK.world.kinds.plaster], asphalt: [LOOK.world.zones.asphalt], apron: [LOOK.world.zones.apron] }
     const lowest: Record<string, number> = {}
     await inBrowser(worldPage(), async (page, errors) => {
-      for (const name of WORLD_MATERIALS) {
+      for (const name of names) {
         const { samples } = await run<{ samples: number[][] }>(page, `window.factors('${name}')`)
         expect(samples, `${name}: every 16th pixel in x and y`).toHaveLength(4096)
         // the 5th and 95th percentile of the luminance of the factor over the 4,096 samples; the samples between them are kept
@@ -621,15 +698,18 @@ window.longshore = longshore`
         const [lo, hi] = [sorted[Math.floor(0.05 * sorted.length)]!, sorted[Math.floor(0.95 * sorted.length)]!]
         const band = samples.filter((f) => lumOf(f) >= lo && lumOf(f) <= hi)
         expect(band.length, `${name} band`).toBeGreaterThan(3500)
-        for (const [nn, n] of Object.entries(NORMALS)) {
-          for (const hex of bases[name]!) {
-            for (const m of [0.92, 0.74, 0.68]) {
-              const base = srgb(hex).map((v) => lin(v * m))
-              for (const f of band) {
-                for (const team of [TEAM_TOKENS.A, TEAM_TOKENS.B]) {
-                  const d = cie76(lit(base.map((v, k) => v * f[k]!) as V3, n), litHex(team, n))
-                  const key = `${name} ${nn}`
-                  lowest[key] = Math.min(lowest[key] ?? Infinity, d)
+        // BL-108: under BL-102's light and under the new one (the photographed sky's sun and hemisphere)
+        for (const [light, rig] of [['old', OLD_RIG], ['new', NEW_RIG]] as const) {
+          for (const [nn, n] of Object.entries(normalsOf(rig))) {
+            for (const hex of bases[name]!) {
+              for (const m of [0.92, 0.74, 0.68]) {
+                const base = srgb(hex).map((v) => lin(v * m))
+                for (const f of band) {
+                  for (const team of [TEAM_TOKENS.A, TEAM_TOKENS.B]) {
+                    const d = cie76(lit(base.map((v, k) => v * f[k]!) as V3, n, rig), litHex(team, n, 1, rig))
+                    const key = `${name} ${nn} ${light}`
+                    lowest[key] = Math.min(lowest[key] ?? Infinity, d)
+                  }
                 }
               }
             }
@@ -640,6 +720,14 @@ window.longshore = longshore`
     })
     console.log('lowest texel-band distances', JSON.stringify(Object.fromEntries(Object.entries(lowest).map(([k, v]) => [k, Number(v.toFixed(1))]))))
     for (const [key, d] of Object.entries(lowest)) expect(d, key).toBeGreaterThanOrEqual(6)
+  }
+
+  it('colour distance, texel band: for every textured material (and, for containers, each of the four instance colours), the texels between the 5th and 95th percentile of factor luminance, times 0.92, 0.74 and 0.68, lit and ACES-mapped by the shared helper (`lit`, `litHex`, `NORMALS` and `cie76` move, with the ACES function and the other helpers they use, from `look.test.ts`, where they are private, into `src/testing/colour.ts`, which today holds only the unlit `cie76Hex`; both `look.test.ts` and `look.browser.test.ts` import them from there; spec review round 3), are at least 6 CIE76 from the lit Meridian and Ashfall vest colours under the same normal (up, sun, shade)', async () => {
+    await texelBand(WORLD_MATERIALS.filter((m) => !['brick', 'plaster', 'asphalt', 'apron'].includes(m)))
+  }, 180_000)
+
+  it('colour distance, texel band: the BL-105 line runs for the 4 new sets, at least 6 CIE76 from the lit team vests (up, sun, shade)', async () => {
+    await texelBand(['brick', 'plaster', 'asphalt', 'apron'])
   }, 180_000)
 
   /** Three runs of the same page (BL-105): every `createRenderer` case below uses this. */
@@ -664,7 +752,9 @@ window.longshore = longshore`
         expect(textured.after, `${mapId} ${detail}: no program compiled in play`).toBe(textured.setup)
         expect(plain.after).toBe(plain.setup)
         // two runs of the same setup: the world adds the trim program and the water's own program (5 world programs against 3); the ground and box programs replace today's two
-        expect(textured.setup - plain.setup, `${mapId} ${detail}: programs`).toBe(2)
+        // BL-108 and BL-109 add four more, drawn on both maps: the perimeter skin, the apron, the sea and the skyline (the photographed sky replaces the gradient dome's program, so it adds none)
+        // BL-110, BL-111 and BL-117: the glass patch and the decals add programs, the interior water takes the sea's shader (in place of the BL_BOX Lambert), the wall kinds share the box program: one more in all
+        expect(textured.setup - plain.setup, `${mapId} ${detail}: programs`).toBe(7)
       }
     }
   }, 900_000)
@@ -679,29 +769,33 @@ window.longshore = longshore`
     expect(counts[0], 'the same programs with a set and without one (the five samplers are always bound)').toBe(counts[1])
   }, 600_000)
 
-  it('initial upload: createRenderer with the 15 textures and a FigureDetail set calls renderer.initTexture (wrapped by the test) for each of the 15 + 1 + 4 = 20 distinct textures (the 15 world files, the contact grid from BuiltScene.contactTexture and the 4 figure files; the fifth figure file is one of the 15) before the precompile, so nothing uploads in the first live frame', async () => {
+  it('initial upload: createRenderer with the 15 textures and a FigureDetail set calls renderer.initTexture (wrapped by the test) for each of the 27 + 1 + 1 + 1 + 4 = 34 distinct textures (the 27 world files, the sky, the contact grid from BuiltScene.contactTexture, the decal atlas from BuiltScene.decalAtlas and the 4 figure files; the fifth figure file is one of the 27) before the precompile, so nothing uploads in the first live frame', async () => {
     await inBrowser(rendererPage('saltworks', 'load', 'load'), async (page, errors) => {
-      const r = await run<{ total: number; distinct: number; atCompile: number; world: number; contact: number; figure: number; before: number; after: number }>(page, `(() => {
+      const r = await run<{ total: number; distinct: number; atCompile: number; world: number; sky: number; contact: number; atlas: number; figure: number; before: number; after: number }>(page, `(() => {
         const set = new Set(window.uploads)
-        const world = Object.values(window.textures).flatMap((m) => [m.diff, m.nor, m.arm])
+        const world = Object.values(window.textures).flatMap((m) => (m.diff ? [m.diff, m.nor, m.arm] : []))
         const figure = Object.values(window.detail)
         const before = window.r.three.info.memory.textures
         for (let i = 0; i < 3; i++) window.frame()
         return {
           total: window.uploads.length, distinct: set.size, atCompile: window.uploadsAtCompile,
           world: world.filter((t) => set.has(t)).length,
+          sky: set.has(window.textures.sky) ? 1 : 0,
           figure: figure.filter((t) => set.has(t)).length,
           contact: window.uploads.filter((t) => t.isDataTexture && t.format === window.THREE.RedFormat && !t.generateMipmaps).length,
+          atlas: window.uploads.filter((t) => t.isCanvasTexture).length,
           before, after: window.r.three.info.memory.textures,
         }
       })()`)
       expect(errors).toEqual([])
-      expect(r.world, 'the 15 world files').toBe(15)
+      expect(r.world, 'the 27 world files').toBe(27)
       expect(r.figure, 'the 5 figure textures (the fifth is one of the 15)').toBe(5)
+      expect(r.sky, 'the sky picture (BL-108)').toBe(1)
       expect(r.contact, 'the contact grid').toBe(1)
-      expect(r.distinct, 'distinct textures: 15 + 1 + 4').toBe(20)
-      expect(r.total, 'each uploaded once').toBe(20)
-      expect(r.atCompile, 'all of them before the first compile').toBe(20)
+      expect(r.atlas, 'the decal atlas of BL-111 and the effects atlas of BL-113, drawn in code').toBe(2)
+      expect(r.distinct, 'distinct textures: 27 + the sky + the contact grid + the decal atlas + 4 + the effects atlas + the blob shadow').toBe(36)
+      expect(r.total, 'each uploaded once').toBe(36)
+      expect(r.atCompile, 'all of them before the first compile').toBe(36)
       expect(r.after, 'the first live frames upload no new texture').toBe(r.before)
     })
   }, 180_000)
@@ -772,9 +866,9 @@ window.ready = true
         })
       })()`)
       console.log(`wall centre patch, fine detail: textured ${r.before.hf.toFixed(2)} before, ${r.after.hf.toFixed(2)} after the restore; plain ${plainHf.toFixed(2)}`)
-      expect(r.uploadsBefore, 'the 16 textures at set-up').toBe(16)
-      expect(r.uploadsAfterRestore - r.uploadsBefore, 'uploaded again by the restore handler').toBe(16)
-      expect(r.distinctAfter, 'all 16 distinct').toBe(16)
+      expect(r.uploadsBefore, 'the 27 maps, the sky, the contact grid, the effects atlas and the blob shadow at set-up (a test map has no decals)').toBe(31)
+      expect(r.uploadsAfterRestore - r.uploadsBefore, 'uploaded again by the restore handler').toBe(31)
+      expect(r.distinctAfter, 'all 31 distinct').toBe(31)
       expect(r.programsAfterPlay, 'no program compiled in play after the restore').toBe(r.programsAfterRestore)
       expect(r.before.hf, 'the wall is textured: far more fine detail than the flat palette colour').toBeGreaterThan(plainHf * 2)
       expect(r.after.hf, 'still textured after the restore').toBeGreaterThan(plainHf * 2)
@@ -783,9 +877,9 @@ window.ready = true
     })
   }, 300_000)
 
-  it('a page whose texture files all fail to load starts, draws today\'s look (tally 196 / 228), logs one console.warn per loader (two when both loaders run, as main.ts runs them) and no page error', async () => {
+  it('a page whose texture files all fail to load starts, draws today\'s look (tally 108 / 140 with the effects on), logs one console.warn per loader (two when both loaders run, as main.ts runs them) and no page error', async () => {
     // both loaders run, as main.ts runs them: one warning each
-    for (const [mapId, tally] of [['saltworks', 196], ['longshore', 228]] as const) {
+    for (const [mapId, tally] of [['saltworks', 108], ['longshore', 140]] as const) { // meshes drawn with the effects on: 1 hole mesh in place of 64, the blob shadow, the new effects
       await inBrowser(rendererPage(mapId, 'load', 'load'), async (page, errors, warnings) => {
         const r = await run<{ textures: unknown; detail: unknown; meshes: number; trim: boolean; ground: string }>(page, `(() => {
           const events = Array.from({ length: 74 }, () => ({ type: 'hit', tick: 0, pos: [1, 1, 1], normal: [0, 1, 0] }))
@@ -796,7 +890,7 @@ window.ready = true
         })()`)
         expect(r.textures, mapId).toBeNull()
         expect(r.detail, `${mapId} no figure set`).toBeNull()
-        expect(r.meshes + 30, `${mapId} tally`).toBe(tally) // 30 = the effects budget of the tally
+        expect(r.meshes, `${mapId} tally`).toBe(tally)
         expect(r.trim, 'no trim mesh').toBe(false)
         expect(r.ground, 'a plain ground plane').toBe('PlaneGeometry')
         expect(warnings.filter((w) => /world textures/.test(w)), `${mapId} one console.warn from the world loader`).toHaveLength(1)
@@ -807,6 +901,59 @@ window.ready = true
       }, { abortTextures: true })
     }
   }, 300_000)
+})
+
+describe('the photographed sky in a headless browser (BL-108)', () => {
+  it('with the HDR loaded the pixel at elevation 0 degrees (camera pitch 0, a frame of the dome alone with no map, apron or sea) equals the fog colour within 2 % per channel (tolerance proposed, the pattern of BL-106\'s 2 % lines), and the sky above 30 degrees is not a vertical gradient: 16 columns of 1 pixel differ by more than 3 % in luminance somewhere', async () => {
+    await inBrowser(worldPage(), async (page, errors) => {
+      const r = await run<{ horizon: number[]; sky: number[][]; hasSky: boolean }>(page, `(() => {
+        // no boxes, so no backdrop (the map is not one of the two) and no walls: the ground ends 15 m away, 6 degrees under the horizon
+        const map = window.mkMap([], [30, 12, 30])
+        // an odd height puts the middle of the centre row on the horizon: pitch 0, elevation 0
+        window.shoot({ map, w: 512, h: 511, fov: 70, pos: [15, 1.65, 15], target: [16, 1.65, 15] })
+        const horizon = window.read(256, 255, 1, 1)
+        // 16 pixels at one elevation, 45 degrees, all the way round: the camera turns about the vertical axis, so the middle pixel stays on one circle of the sky
+        const sky = Array.from({ length: 16 }, (_, i) => {
+          const az = (i / 16) * 2 * Math.PI
+          window.shoot({ map, w: 64, h: 65, fov: 20, pos: [15, 1.65, 15], target: [15 + Math.cos(az), 1.65 + 1, 15 + Math.sin(az)] })
+          return window.read(32, 32, 1, 1)
+        })
+        return { horizon, sky, hasSky: !!window.textures.sky }
+      })()`)
+      expect(errors).toEqual([])
+      expect(r.hasSky, 'the loader handed over the HDR').toBe(true)
+      const fog = [(LOOK.world.fog.color >> 16) & 255, (LOOK.world.fog.color >> 8) & 255, LOOK.world.fog.color & 255]
+      console.log(`horizon pixel ${r.horizon} against the fog colour ${fog}; luminance of 16 sky columns at 45 degrees: ${r.sky.map((p) => lum(p).toFixed(0))}`)
+      r.horizon.forEach((v, k) => expect(Math.abs(v - fog[k]!) / 255, `horizon ${'rgb'[k]}: ${v} against ${fog[k]}`).toBeLessThanOrEqual(0.02))
+      const l = r.sky.map(lum)
+      expect((Math.max(...l) - Math.min(...l)) / Math.max(...l), 'the sky is not one vertical gradient: its luminance changes along the row').toBeGreaterThan(0.03)
+    })
+  }, 180_000)
+
+  it('the figure environment is baked from the sky shader: renderer.info.render.calls is unchanged after the bake and scene.environment is null', async () => {
+    await inBrowser(rendererPage('saltworks', 'load'), async (page, errors) => {
+      const r = await run<{ before: number; after: number; env: unknown; baked: string[]; maps: number }>(page, `(async () => {
+        const { figureEnvironment } = await import('https://breach.local/src/render/surface')
+        const three = window.r.three
+        window.frame()
+        const before = three.info.render.calls
+        // watch what the bake draws: the shader of its one mesh
+        const baked = []
+        const original = window.THREE.PMREMGenerator.prototype.fromScene
+        window.THREE.PMREMGenerator.prototype.fromScene = function (scene, ...a) { baked.push(scene.children.map((o) => o.material.fragmentShader).join('')); return original.call(this, scene, ...a) }
+        const fresh = figureEnvironment(three, true, window.textures.sky)
+        window.THREE.PMREMGenerator.prototype.fromScene = original
+        window.frame()
+        const maps = new Set()
+        window.r.scene.traverse((o) => { if (o.isMesh && o.material.envMap) maps.add(o.material.envMap) })
+        return { before, after: three.info.render.calls, env: window.r.scene.environment, baked: baked.map((s) => (s.includes('tSky') ? 'sky' : 'gradient')), maps: maps.size, fresh: !!fresh }
+      })()`)
+      expect(errors).toEqual([])
+      expect(r.baked, 'the bake draws the sky shader').toEqual(['sky'])
+      expect(r.after, 'a frame after the bake draws as many calls as before it').toBe(r.before)
+      expect(r.env, 'scene.environment stays null for the world').toBeNull()
+    })
+  }, 180_000)
 })
 
 describe('figure detail in a headless browser (BL-107)', () => {
@@ -1082,10 +1229,11 @@ window.longshore = validateMap(await (await fetch('https://breach.local/maps/lon
         })()`)
         console.log(`${name}: middle ${r.on.open} with the trims, ${r.off.open} without; frame bar ${r.on.bar} with, ${r.off.bar} without`)
         expect(maxDiff(r.on.open, r.off.open), `${name}: the middle shows the view through it, no trim colour`).toBeLessThanOrEqual(2)
-        // the bar is darker than the wall it stands on: its colour is the frame colour (0xafa389 drawn) against the concrete (0xd8d0bf)
+        // the bar is not the wall it stands on: its colour is the frame colour (0xafa389 drawn) against the wall (the concrete 0xd8d0bf, darker than the bar of today's frame; since BL-110 the wall may be brick or yellow plaster, so the bar may be the lighter of the two)
         const ratio = lum(r.on.bar) / lum(r.off.bar)
         expect(ratio, `${name}: the frame bar is drawn in the frame colour (${r.on.bar} against ${r.off.bar})`).toBeGreaterThan(0.5)
-        expect(ratio, `${name}: the frame bar is not the wall colour`).toBeLessThan(0.92)
+        expect(ratio, `${name}: the frame bar is drawn in the frame colour (${r.on.bar} against ${r.off.bar})`).toBeLessThan(5)
+        expect(Math.abs(ratio - 1), `${name}: the frame bar is not the wall colour`).toBeGreaterThan(0.08)
       }
       expect(errors).toEqual([])
     })

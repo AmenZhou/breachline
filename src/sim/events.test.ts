@@ -79,9 +79,10 @@ describe('M3 events (BL-R4, BL-42, BL-43)', () => {
     s.tick(1)
     expect(s.events.filter((e) => e.type === 'spawn')).toEqual([{ type: 'spawn', tick: 180, actorId: 1, pos: [50, 0, 50] }])
   })
-  it('match_end carries winner and scores, and the match ends in the same tick as the deciding kill', () => {
+  it('match_end carries winner and scores, and a kill in the last tick counts', () => {
     const s = sim(arena())
     s.state.score = { A: 49, B: 3 }
+    s.state.timeLeft = 1
     addEnemy(s, 5).hp = 10
     s.state.player.adsT = 1
     s.tick(1, { buttons: ['ads', 'fire'], pitch: pitchAt(5, 1.2) })
@@ -92,7 +93,7 @@ describe('M3 events (BL-R4, BL-42, BL-43)', () => {
   })
   it('after match_end the step does nothing: no events, no tick', () => {
     const s = sim(arena())
-    s.state.score = { A: 50, B: 0 }
+    s.state.timeLeft = 1
     s.tick(1)
     const tick = s.state.tick
     expect(step(s.state, {}, s.map)).toEqual([])

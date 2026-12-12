@@ -137,3 +137,30 @@ export function attachScoreboardKey(target: Window, setOpen: (open: boolean) => 
     target.removeEventListener('keyup', up)
   }
 }
+
+/** BL-112: calls `fn` on every click and key press on the page (a user gesture that may resume a blocked audio context). It never throws and never rejects unhandled. */
+export function onGesture(target: Window, fn: () => Promise<void> | void): () => void {
+  const run = (): void => {
+    try {
+      void Promise.resolve(fn()).catch(() => {})
+    } catch {
+      // a throwing callback never reaches the page
+    }
+  }
+  target.addEventListener('pointerdown', run)
+  target.addEventListener('keydown', run)
+  return () => {
+    target.removeEventListener('pointerdown', run)
+    target.removeEventListener('keydown', run)
+  }
+}
+
+/** Asks for the pointer lock. Chromium returns a promise that rejects when the lock is refused (an automated browser, a lost gesture); that is one console.warn, never an uncaught error. Browsers that return undefined are fine. */
+export function lockPointer(el: { requestPointerLock(): Promise<void> | void }): void {
+  const warn = (e: unknown): void => console.warn(`pointer lock refused: ${e instanceof Error ? e.message : String(e)}`)
+  try {
+    void Promise.resolve(el.requestPointerLock()).catch(warn)
+  } catch (e) {
+    warn(e)
+  }
+}

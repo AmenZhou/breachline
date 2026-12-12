@@ -54,9 +54,19 @@ describe('the frame-cost hand-check scripts (BL-105, BL-107)', () => {
     expect(text.includes("await loadWorldTextures(), await loadFigureDetail()"), 'the new side passes the figure set').toBe(true)
   })
 
-  it('world-frame-cost.mjs checks a ceiling on the Longshore street view only (3.0): the combined 16-soldier scene has none, and the header no longer says the figure code of the two sides is the same', () => {
+  it('both frame-cost scripts aim the camera with aimYaw and aimPitch, which the camera reads, not only yaw and pitch (code review 1 F3), and the header names the 27 files and the sky (A2)', () => {
+    expect(read(path.join(root, 'src/render/camera.ts')).includes('player.aimYaw'), 'the camera reads aimYaw').toBe(true)
+    for (const script of ['world-frame-cost.mjs', 'figure-frame-cost.mjs']) {
+      const text = read(path.join(root, 'scripts', script))
+      expect(/state\.player\.aimYaw = /.test(text), `${script} sets aimYaw`).toBe(true)
+      expect(/state\.player\.aimPitch = /.test(text), `${script} sets aimPitch`).toBe(true)
+    }
+    expect(read(path.join(root, 'scripts/world-frame-cost.mjs')).includes('with the 15\n// textures'), 'the old file count is gone').toBe(false)
+  })
+
+  it('world-frame-cost.mjs checks a ceiling on the Longshore street view only (3.5): the combined 16-soldier scene has none, and the header no longer says the figure code of the two sides is the same', () => {
     const text = read(path.join(root, 'scripts/world-frame-cost.mjs'))
-    expect(/'Longshore street view': \{[^}]*ceiling: 3\.0 \}/.test(text), 'the street view has the ceiling 3.0').toBe(true)
+    expect(/'Longshore street view': \{[^}]*ceiling: 3\.5 \}/.test(text), 'the street view has the ceiling 3.5 (owner, 2026-12-10, BL-105 amended)').toBe(true)
     expect(/'16 soldiers \(Saltworks\)': \{[^}]*ceiling: null \}/.test(text), 'the 16-soldier scene has no ceiling').toBe(true)
     expect(text.includes('measured, no ceiling'), 'it prints "measured, no ceiling"').toBe(true)
     expect(text.includes('so the script measures the world only'), 'the old header sentence is gone').toBe(false)

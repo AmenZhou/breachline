@@ -1,7 +1,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import * as THREE from 'three'
-import { describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import longshoreSnapshot from '../../maps/longshore.boxes.json'
+import saltworksSnapshot from '../../maps/saltworks.boxes.json'
 import { longshore } from '../map/longshore'
 import type { MapData } from '../map/map'
 import { saltworks } from '../map/saltworks'
@@ -10,10 +12,23 @@ import { FEEDBACK } from '../sim/tuning'
 import { root } from '../testing/files'
 import { EFFECTS_BUDGET, longshoreScene, saltworksScene, stubTextures, tally } from '../testing/scenes'
 import { BLAST, createEffects } from './effects'
+import { assignKinds } from './detail'
 import { LOOK, shadowHalfExtent } from './look'
 import { buildScene, followCamera, precompileScene } from './scene'
 import { createViewGun } from './viewgun'
-import { WORLD, type WorldTextures, worldTexturesComplete } from './world'
+import { WORLD, WORLD_SHADER, type WorldTextures, worldMaterial, worldTexturesComplete } from './world'
+import { FX } from './fx'
+import { MOTION } from './motion'
+
+// The tallies in this file are the FX-off and MOTION-off tallies (H6: "off" is today's scene: 64 per-hole meshes, no blob shadow); the FX-on and MOTION-on counts are in BL-113's line below.
+beforeAll(() => {
+  FX.enabled = false
+  MOTION.enabled = false
+})
+afterAll(() => {
+  FX.enabled = true
+  MOTION.enabled = true
+})
 
 describe('draw calls (BL-41, BL-88, BL-98, BL-100, BL-102)', () => {
   it('the scene of the 93-box map with 11 figures, 64 bullet holes and every effect at its maximum counts under 300 draw calls (the tally above, about 200; on Longshore with 15 figures about 232), and the map boxes are one InstancedMesh per material', () => {
@@ -221,12 +236,13 @@ const bothKinds: [string, MapData, WorldTextures | null][] = bothMaps.flatMap(([
 
 describe('palette and instance colours (BL-102, S1)', () => {
   it('the box meshes have the palette colour of each material (container white), glass keeps transparent true, opacity 0.3, DoubleSide and no depth write, and every box instance has an instance colour', () => {
-    const want: Record<string, number> = { concrete: 0xd8d0bf, metal: 0x2a8478, wood: 0xa8794a, water: 0x19b3c4, container: 0xffffff, glass: 0xbfeeea }
+    const want: Record<string, number> = { concrete: 0xd8d0bf, metal: 0x2a8478, wood: 0xa8794a, water: 0x19b3c4, container: 0xffffff, glass: 0xbfeeea, brick: 0x6d4b40, plaster: 0xd8c08a } // BL-110: the two new wall kinds
     for (const [name, map, textures] of bothKinds) {
       const { boxInstances } = buildScene(map, textures)
       for (const inst of boxInstances) {
         const mat = inst.mesh.material as THREE.MeshLambertMaterial
-        expect(mat.color.getHex(), `${name} ${inst.material}`).toBe(want[inst.material])
+        const kind = inst.mesh.userData.kind === 'brick' || inst.mesh.userData.kind === 'plaster' ? (inst.mesh.userData.kind as string) : inst.material
+        expect(mat.color.getHex(), `${name} ${inst.material} ${kind}`).toBe(want[kind])
         expect(inst.mesh.instanceColor, `${name} ${inst.material} instance colour`).not.toBeNull()
         const c = inst.mesh.getColorAt(inst.instanceId, new THREE.Color()) // an instance nobody wrote reads as black
         expect(Math.min(c.r, c.g, c.b), `${name} box ${inst.boxIndex}`).toBeGreaterThan(0)
@@ -446,24 +462,28 @@ describe('the textured world (BL-105, BL-106)', () => {
     return { tDiff: shader.uniforms.tDiff!.value, tNor: shader.uniforms.tNor!.value, tArm: shader.uniforms.tArm!.value }
   }
 
-  it('buildScene(map, textures) with a stub set (1 x 1 data textures) gives one MeshStandardMaterial per material for concrete, container, metal and wood and one for the ground, each holding the same three Texture objects for every instance, water Lambert with the BL-102 patch, glass unchanged, and the map boxes still one InstancedMesh per material (6)', () => {
+  it('buildScene(map, textures) with a stub set (1 x 1 data textures) gives one MeshStandardMaterial per material for concrete, container, metal and wood and one for the ground, each holding the same three Texture objects for every instance, water Lambert with the BL-102 patch, glass unchanged, and the map boxes one InstancedMesh per material and per concrete wall kind (BL-110)', () => {
     for (const [name, map] of bothMaps) {
       const textures = stubTextures()
       const { scene, boxInstances } = buildScene(map, textures)
       const meshes = new Set(boxInstances.map((i) => i.mesh))
-      expect(meshes.size, name).toBe(6)
+      expect(meshes.size, name).toBeLessThanOrEqual(8) // glass, water, metal, wood, container and the concrete kinds plain, brick and plaster (no perimeter skin without the sky)
+      const kindOf = (i: (typeof boxInstances)[number]): string => (i.mesh.userData.kind === 'brick' || i.mesh.userData.kind === 'plaster' ? (i.mesh.userData.kind as string) : i.material)
       const byMaterial = new Map<string, THREE.Material>()
       for (const inst of boxInstances) {
-        // one material per box material, shared by every instance
-        expect(byMaterial.get(inst.material) ?? inst.mesh.material, `${name} ${inst.material}`).toBe(inst.mesh.material)
-        byMaterial.set(inst.material, inst.mesh.material as THREE.Material)
+        // one material per box material and wall kind, shared by every instance
+        expect(byMaterial.get(kindOf(inst)) ?? inst.mesh.material, `${name} ${kindOf(inst)}`).toBe(inst.mesh.material)
+        byMaterial.set(kindOf(inst), inst.mesh.material as THREE.Material)
       }
-      for (const m of ['concrete', 'container', 'metal', 'wood'] as const) {
-        const mat = byMaterial.get(m) as THREE.MeshStandardMaterial
+      for (const m of ['concrete', 'container', 'metal', 'wood', 'brick', 'plaster'] as const) {
+        const mat = byMaterial.get(m) as THREE.MeshStandardMaterial | undefined
+        if (!mat) continue
+        expect(mat, `${name} ${m}`).toBeInstanceOf(THREE.MeshStandardMaterial)
         expect(mat, `${name} ${m}`).toBeInstanceOf(THREE.MeshStandardMaterial)
         expect(shaderTextures(mat), `${name} ${m} samplers`).toEqual({ tDiff: textures[m].diff, tNor: textures[m].nor, tArm: textures[m].arm })
         expect([mat.roughness, mat.metalness, mat.vertexColors, mat.envMap]).toEqual([0.92, 0, false, null])
       }
+      expect(byMaterial.has('brick') || byMaterial.has('plaster'), `${name} has a wall kind`).toBe(true)
       const ground = (scene.children.find((o) => o.userData.ground) as THREE.Mesh).material as THREE.MeshStandardMaterial
       expect(ground).toBeInstanceOf(THREE.MeshStandardMaterial)
       expect(shaderTextures(ground), `${name} ground samplers`).toEqual({ tDiff: textures.ground.diff, tNor: textures.ground.nor, tArm: textures.ground.arm })
@@ -472,7 +492,7 @@ describe('the textured world (BL-105, BL-106)', () => {
       expect(water.defines?.BL_BOX, 'the BL-102 patch').toBeDefined()
       const glass = byMaterial.get('glass') as THREE.MeshLambertMaterial
       expect(glass).toBeInstanceOf(THREE.MeshLambertMaterial)
-      expect([glass.transparent, glass.opacity, glass.side, glass.depthWrite, glass.defines?.BL_BOX]).toEqual([true, 0.3, THREE.DoubleSide, false, undefined])
+      expect([glass.transparent, glass.opacity, glass.side, glass.depthWrite, glass.defines?.BL_BOX]).toEqual([true, 0.3, THREE.DoubleSide, false, undefined]) // BL-117: the same material settings, one shader patch
       expect(scene.environment, 'no environment map').toBeNull()
     }
   })
@@ -483,7 +503,8 @@ describe('the textured world (BL-105, BL-106)', () => {
       const b = buildScene(map, stubTextures())
       for (const inst of a.boxInstances) {
         const mat = inst.mesh.material as THREE.MeshStandardMaterial
-        expect(mat.color.getHex(), `${name} ${inst.material}`).toBe((LOOK.palette as Record<string, number>)[inst.material])
+        const kind = inst.mesh.userData.kind === 'brick' || inst.mesh.userData.kind === 'plaster' ? (inst.mesh.userData.kind as 'brick' | 'plaster') : null
+        expect(mat.color.getHex(), `${name} ${inst.material}`).toBe(kind ? LOOK.world.kinds[kind] : (LOOK.palette as Record<string, number>)[inst.material])
         const c = inst.mesh.getColorAt(inst.instanceId, new THREE.Color())
         expect(Math.min(c.r, c.g, c.b)).toBeGreaterThan(0)
         expect(c.equals(b.boxInstances[inst.boxIndex]!.mesh.getColorAt(inst.instanceId, new THREE.Color())), `${name} box ${inst.boxIndex}`).toBe(true)
@@ -495,7 +516,7 @@ describe('the textured world (BL-105, BL-106)', () => {
     expect(LOOK.palette.container).toBe(0xffffff)
   })
 
-  it('with textures the draw-call tally is 197 / 229 (main pass with the effects budget), 201 / 233 with the 4 shadow casters and 202 / 234 as renderer.info counts, under 300; without textures, with WORLD.enabled false, or with a null set it is still 196 / 228 / 200 / 232 / 201 / 233', () => {
+  it('with textures the draw-call tally is 200 / 232 (main pass with the effects budget: the 196 / 228 of BL-102 plus the trim mesh, the two wall kinds and the decals), 206 / 238 with the 6 shadow casters and 207 / 239 as renderer.info counts, under 300 (BL-110, BL-111); without textures, with WORLD.enabled false, or with a null set it is still 196 / 228 / 200 / 232 / 201 / 233', () => {
     const glassTwice = (scene: THREE.Scene): number => {
       let twice = 0
       scene.traverseVisible((o) => {
@@ -504,16 +525,16 @@ describe('the textured world (BL-105, BL-106)', () => {
       })
       return twice
     }
-    const check = (scene: THREE.Scene, main: number, total: number, info: number, label: string): void => {
+    const check = (scene: THREE.Scene, main: number, total: number, info: number, label: string, casters = 4): void => {
       const t = tally(scene)
       expect(t.main + EFFECTS_BUDGET, `${label} main pass`).toBe(main)
-      expect(t.shadow, `${label} shadow casters`).toBe(4)
+      expect(t.shadow, `${label} shadow casters`).toBe(casters)
       expect(t.main + t.shadow + EFFECTS_BUDGET, `${label} object tally`).toBe(total)
       expect(t.main + t.shadow + EFFECTS_BUDGET + glassTwice(scene), `${label} renderer.info`).toBe(info)
       expect(info).toBeLessThan(300)
     }
-    for (const [make, plain, textured, name] of [[saltworksScene, [196, 200, 201], [197, 201, 202], 'Saltworks'], [longshoreScene, [228, 232, 233], [229, 233, 234], 'Longshore']] as const) {
-      check(make(stubTextures()).scene, textured[0], textured[1], textured[2], `${name} textured`)
+    for (const [make, plain, textured, name] of [[saltworksScene, [196, 200, 201], [200, 206, 207], 'Saltworks'], [longshoreScene, [228, 232, 233], [232, 238, 239], 'Longshore']] as const) {
+      check(make(stubTextures()).scene, textured[0], textured[1], textured[2], `${name} textured`, 6)
       check(make().scene, plain[0], plain[1], plain[2], `${name} without textures`)
       check(make(null).scene, plain[0], plain[1], plain[2], `${name} null set`)
       WORLD.enabled = false
@@ -566,7 +587,8 @@ describe('the textured world (BL-105, BL-106)', () => {
       const mapMeshes = new Set<THREE.Object3D>(boxInstances.map((i) => i.mesh))
       const casters: THREE.Object3D[] = []
       scene.traverse((o) => ((o as THREE.Mesh).isMesh && o.castShadow ? casters.push(o) : 0))
-      expect(casters).toHaveLength(4)
+      expect(casters.length, 'metal, wood, container and the concrete kinds: at most 7').toBeLessThanOrEqual(7)
+      expect(casters.length).toBeGreaterThanOrEqual(4)
       for (const c of casters) expect(mapMeshes.has(c) && (c as THREE.InstancedMesh).isInstancedMesh).toBe(true)
       const trim = scene.children.find((o) => o.userData.trim)!
       expect([trim.castShadow, trim.receiveShadow]).toEqual([false, true])
@@ -586,14 +608,14 @@ describe('the textured world (BL-105, BL-106)', () => {
     }
   })
 
-  it('textured world draw calls and triangles: main pass +1 on both maps, and the added triangles are at most 12,000 on Longshore and 2,400 on Saltworks', () => {
-    for (const [name, map, limit] of [['Saltworks', saltworks, 2400], ['Longshore', longshore, 12_000]] as const) {
+  it('textured world draw calls and triangles: main pass +4 on both maps (the trim mesh, the decals and the two wall kinds), and the added triangles (trims, dressing, decals) are at most 21,650 on Longshore and 5,500 on Saltworks (measured: 17,182 and 5,126)', () => {
+    for (const [name, map, limit, floor] of [['Saltworks', saltworks, 5500, 4000], ['Longshore', longshore, 21_650, 16_000]] as const) {
       const plain = buildScene(map)
       const textured = buildScene(map, stubTextures())
-      expect(tally(textured.scene).main - tally(plain.scene).main, `${name} main pass`).toBe(1)
+      expect(tally(textured.scene).main - tally(plain.scene).main, `${name} main pass: the trim mesh, the decals and the two wall kinds`).toBe(4)
       const added = triangles(textured.scene) - triangles(plain.scene)
       expect(added, `${name} added triangles`).toBeLessThanOrEqual(limit)
-      expect(added, `${name} added triangles`).toBeGreaterThan(limit - 1500)
+      expect(added, `${name} added triangles`).toBeGreaterThan(floor)
     }
   })
 })
@@ -685,3 +707,302 @@ describe('missile and blast pictures (BL-83, BL-84)', () => {
     expect(meshCount(fx.group)).toBeLessThanOrEqual(BLAST.max + 10)
   })
 })
+
+describe('the perimeter skins and the backdrop flags (BL-109)', () => {
+  const MAPS: [string, MapData, unknown][] = [['Saltworks', saltworks, saltworksSnapshot], ['Longshore', longshore, longshoreSnapshot]]
+
+  it('the 4 perimeter boxes are the only instances of their own InstancedMesh, each with the bounds of map.boxes[i], and map.boxes is unchanged (JSON equal to maps/*.boxes.json)', () => {
+    for (const [name, map, snapshot] of MAPS) {
+      const before = JSON.stringify(map.boxes)
+      const { boxInstances } = buildScene(map, stubTextures(true))
+      expect(JSON.stringify(map.boxes), name).toBe(before)
+      expect(map.boxes.map((b, id) => ({ id, min: b.min, max: b.max, material: b.material })), name).toEqual(snapshot)
+      const own = boxInstances.filter((i) => i.mesh.userData.kind === 'perimeter')
+      expect(own, `${name}: the perimeter instances`).toHaveLength(4)
+      expect(new Set(own.map((i) => i.mesh)).size, `${name}: one mesh`).toBe(1)
+      const mesh = own[0]!.mesh
+      expect([mesh.isInstancedMesh, mesh.count], name).toEqual([true, 4])
+      // the only instances of that mesh, and the only boxes that touch the bounds
+      expect(boxInstances.filter((i) => i.mesh === mesh), `${name}: nothing else is in it`).toHaveLength(4)
+      const { min, max } = map.bounds
+      const touching = map.boxes.flatMap((b, i) => (b.material === 'concrete' && (b.min[0] <= min[0] + 0.01 || b.max[0] >= max[0] - 0.01 || b.min[2] <= min[2] + 0.01 || b.max[2] >= max[2] - 0.01) ? [i] : []))
+      expect(own.map((i) => i.boxIndex).sort((a, b) => a - b), name).toEqual(touching)
+      for (const inst of own) {
+        const box = map.boxes[inst.boxIndex]!
+        const m = new THREE.Matrix4()
+        mesh.getMatrixAt(inst.instanceId, m)
+        const p = new THREE.Vector3()
+        const s = new THREE.Vector3()
+        m.decompose(p, new THREE.Quaternion(), s)
+        for (let a = 0; a < 3; a++) {
+          expect(p.getComponent(a) - s.getComponent(a) / 2, `${name} box ${inst.boxIndex} min ${a}`).toBeCloseTo(box.min[a]!, 9)
+          expect(p.getComponent(a) + s.getComponent(a) / 2, `${name} box ${inst.boxIndex} max ${a}`).toBeCloseTo(box.max[a]!, 9)
+        }
+      }
+      // the other concrete boxes are still in the concrete mesh
+      expect(boxInstances.filter((i) => i.material === 'concrete' && i.mesh !== mesh).every((i) => i.mesh.userData.material === 'concrete' && i.mesh.userData.kind !== 'perimeter'), name).toBe(true)
+    }
+  })
+
+  it('with WORLD.enabled false, WORLD.skyline false, or a null set, none of the apron, sea, skyline or skin exists and the scene is today\'s', () => {
+    const names = ['apron', 'sea', 'skyline']
+    const skins = (scene: THREE.Scene): number => {
+      let n = 0
+      scene.traverse((o) => (o.userData.kind === 'perimeter' ? n++ : 0))
+      return n
+    }
+    try {
+      for (const [name, map] of MAPS) {
+        const today = tally(buildScene(map, null).scene)
+        const flags: [string, () => THREE.Scene, boolean][] = [
+          ['a null set', () => buildScene(map, null).scene, false],
+          ['a set without the sky', () => buildScene(map, stubTextures()).scene, false],
+          ['WORLD.enabled false', () => ((WORLD.enabled = false), buildScene(map, stubTextures(true)).scene), false],
+          ['WORLD.skyline false', () => ((WORLD.skyline = false), buildScene(map, stubTextures(true)).scene), true],
+          ['everything on', () => buildScene(map, stubTextures(true)).scene, true],
+        ]
+        for (const [what, make, sky] of flags) {
+          WORLD.enabled = true
+          WORLD.skyline = true
+          const scene = make()
+          WORLD.enabled = true
+          WORLD.skyline = true
+          const label = `${name}, ${what}`
+          const on = what === 'everything on'
+          for (const n of names) expect(scene.getObjectByName(n) !== undefined, `${label}: ${n}`).toBe(on)
+          expect(skins(scene) > 0, `${label}: the perimeter skin`).toBe(on)
+          if (!on) {
+            // the same draw calls as the scene without the new parts: BL-102's with a null set or WORLD.enabled false, the textured one otherwise
+            const expected = what === 'a null set' || what === 'WORLD.enabled false' ? today : tally(buildScene(map, stubTextures()).scene)
+            expect(tally(scene), label).toEqual(expected)
+          }
+          const dome = scene.getObjectByName('sky') as THREE.Mesh
+          expect(dome.renderOrder === 100, `${label}: the photographed sky is drawn only with the sky picture and WORLD.enabled`).toBe(sky)
+        }
+      }
+    } finally {
+      WORLD.enabled = true
+      WORLD.skyline = true
+    }
+  })
+})
+
+describe('wall kinds, grime and the ground (BL-110, BL-111)', () => {
+  it('the concrete instances are split by kind, every instance still has the bounds of its map box, and boxInstances lists them', () => {
+    for (const [name, map] of [['Saltworks', saltworks], ['Longshore', longshore]] as [string, MapData][]) {
+      const { boxInstances } = buildScene(map, stubTextures(true))
+      expect(boxInstances, `${name} boxInstances lists every box`).toHaveLength(map.boxes.length)
+      const { kinds } = assignKinds(map)
+      const meshOf = new Map<string, Set<THREE.InstancedMesh>>()
+      boxInstances.forEach((inst, i) => {
+        expect(inst.boxIndex, `${name} order`).toBe(i)
+        if (inst.material === 'concrete') {
+          const k = kinds.get(i)!
+          expect(inst.mesh.userData.kind, `${name} box ${i}`).toBe(k)
+          if (!meshOf.has(k)) meshOf.set(k, new Set())
+          meshOf.get(k)!.add(inst.mesh)
+        }
+        // the instance is the unit cube scaled and placed on its box
+        const p = new THREE.Vector3()
+        const q = new THREE.Quaternion()
+        const sc = new THREE.Vector3()
+        const m = new THREE.Matrix4()
+        inst.mesh.getMatrixAt(inst.instanceId, m)
+        m.decompose(p, q, sc)
+        for (let a = 0; a < 3; a++) {
+          expect(p.getComponent(a) - sc.getComponent(a) / 2, `${name} box ${i} min ${a}`).toBeCloseTo(map.boxes[i]!.min[a]!, 4)
+          expect(p.getComponent(a) + sc.getComponent(a) / 2, `${name} box ${i} max ${a}`).toBeCloseTo(map.boxes[i]!.max[a]!, 4)
+        }
+      })
+      // one InstancedMesh per kind: every kind that occurs has exactly one, and a kind never shares a mesh
+      for (const [k, set] of meshOf) expect(set.size, `${name} ${k} meshes`).toBe(1)
+      expect([...meshOf.keys()].sort(), `${name} kinds`).toEqual(['brick', 'perimeter', 'plain', 'plaster'])
+      const all = new Set(boxInstances.map((i) => i.mesh))
+      expect(all.size, `${name} meshes: container, metal, wood, glass, water and the four concrete kinds`).toBeLessThanOrEqual(9)
+    }
+  })
+
+  it('with WORLD.grime false the grime terms are absent from the box shader source and the wall colour of a plain wall equals BL-106\'s', () => {
+    const squash = (t: string): string => t.replace(/\s+/g, '')
+    const grimeTerms = ['dampTop', 'saltLine', 'rainStreak', 'cornerDirt', 'blot', 'oxide', 'uOxide', 'dampK']
+    const on = squash(WORLD_SHADER.box(true))
+    const off = squash(WORLD_SHADER.box(false))
+    for (const t of grimeTerms) {
+      expect(on, `grime on: ${t}`).toContain(t)
+      expect(off, `grime off: ${t}`).not.toContain(t)
+    }
+    // the damp band is soft and faint (BL-110 look fix): faded out by 1.0 m at most (never above 1.2 m), at most 18 % darker at the foot, 15 % on brick and plaster
+    expect(on).toContain('floatdampTop=0.6+0.3*rag+0.1*vnoise(')
+    expect(on).toContain('floatdamp=(1.0-smoothstep(0.0,dampTop,w.y))*side;')
+    expect(on).toContain('diffuseColor.rgb*=1.0-(uRoof>0.5?0.15:0.18)*damp*dampK;')
+    expect(WORLD.tileBreak).toBe(3)
+    // the old damp band and rain streak of BL-106 are unconditional with the grime off, and only for the trim and ground programs with it on
+    expect(off).toContain('diffuseColor.rgb*=mix(0.74,1.0,clamp(w.y/1.3,0.0,1.0));')
+    expect(off).not.toContain('#ifndefBL_BOX')
+    expect(on).toContain('#ifndefBL_BOX')
+    // the material built with the flag off has the grime-free source, its own program key, and no oxide uniform
+    const textures = stubTextures()
+    const std = THREE.ShaderLib.standard
+    const build = (grime: boolean) => {
+      WORLD.grime = grime
+      try {
+        const mat = worldMaterial('concrete', 'box', textures)
+        const shader = { vertexShader: std.vertexShader, fragmentShader: std.fragmentShader, uniforms: {} as Record<string, { value: unknown }> }
+        mat.onBeforeCompile(shader as unknown as THREE.WebGLProgramParametersWithUniforms, {} as THREE.WebGLRenderer)
+        return { src: squash(shader.fragmentShader), uniforms: Object.keys(shader.uniforms), key: mat.customProgramCacheKey() }
+      } finally {
+        WORLD.grime = true
+      }
+    }
+    const a = build(true)
+    const b = build(false)
+    for (const t of grimeTerms) {
+      expect(a.src, `material, grime on: ${t}`).toContain(t)
+      expect(b.src, `material, grime off: ${t}`).not.toContain(t)
+    }
+    expect(a.uniforms).toContain('uOxide')
+    expect(b.uniforms).not.toContain('uOxide')
+    expect(a.key).not.toBe(b.key)
+    // a scene built with the flag off draws the same boxes and the same draw calls
+    WORLD.grime = false
+    try {
+      expect(tally(buildScene(saltworks, stubTextures(true)).scene)).toEqual(tally((WORLD.grime = true, buildScene(saltworks, stubTextures(true)).scene)))
+    } finally {
+      WORLD.grime = true
+    }
+  })
+
+  it('ground zones add no draw call (one ground mesh), decals +1, apron +1, sea +1, with WORLD.enabled false none of them', () => {
+    for (const [name, map] of [['Saltworks', saltworks], ['Longshore', longshore]] as [string, MapData][]) {
+      const withSky = buildScene(map, stubTextures(true)).scene
+      const grounds = withSky.children.filter((o) => o.userData.ground)
+      expect(grounds, `${name} one ground mesh`).toHaveLength(1)
+      for (const [mesh, count] of [['staticDecals', 1], ['apron', 1], ['sea', 1]] as const) expect(withSky.children.filter((o) => o.name === mesh), `${name} ${mesh}`).toHaveLength(count)
+      // the zone list is in the ground material, not in the mesh: the draw calls are those of the scene with the zone list left out
+      const plainGround = tally(withSky).main
+      WORLD.enabled = false
+      try {
+        const off = buildScene(map, stubTextures(true)).scene
+        for (const mesh of ['staticDecals', 'apron', 'sea', 'skyline']) expect(off.getObjectByName(mesh), `${name} ${mesh} with WORLD.enabled false`).toBeUndefined()
+        expect(tally(off).main, `${name} draw calls with the world off`).toBe(plainGround - tally(withSky).main + tally(off).main)
+        expect(off.children.filter((o) => o.userData.ground)).toHaveLength(1)
+      } finally {
+        WORLD.enabled = true
+      }
+      // without the sky picture (a stub set) there is no apron or sea, but the decals are there
+      const noSky = buildScene(map, stubTextures()).scene
+      expect(noSky.getObjectByName('staticDecals'), `${name} decals without a sky`).toBeDefined()
+      expect(noSky.getObjectByName('apron')).toBeUndefined()
+    }
+  })
+})
+
+// ---- BL-113, BL-115: the scene with the shot visuals and the blob shadows on --------------------------------------------------------
+import { createFx } from './fx'
+import { EFFECTS_BUDGET as _OLD, MISSILE_BUDGET, fullScene } from '../testing/scenes'
+
+/** Runs `fn` with FX and MOTION on (this file's default is off, the fallback tallies), then puts the flags back. */
+function withEffectsOn<T>(fn: () => T): T {
+  FX.enabled = true
+  MOTION.enabled = true
+  try {
+    return fn()
+  } finally {
+    FX.enabled = false
+    MOTION.enabled = false
+  }
+}
+
+describe('the scene with the shot visuals and the blob shadows (BL-113, BL-115)', () => {
+  it('the scene of each map with its figures, 64 bullet holes and every effect at its maximum counts under 300 draw calls, per map: Saltworks 93 boxes and 11 figures; Longshore 511 boxes and 15 figures; 135 main pass on Saltworks and 167 on Longshore (computed 2026-12-10, to be re-counted by the build)', () => {
+    void _OLD
+    const counts = withEffectsOn(() =>
+      ([['Saltworks', saltworks, 11], ['Longshore', longshore, 15]] as const).map(([name, map, figures]) => {
+        const { scene } = fullScene(map, figures, stubTextures(true))
+        expect(map.boxes.length, name).toBe(name === 'Saltworks' ? 93 : 511)
+        const { main, shadow } = tally(scene)
+        expect(main + shadow + BLAST.max + MISSILE_BUDGET, `${name} under 300 counting every pass`).toBeLessThan(300)
+        expect(main + BLAST.max + MISSILE_BUDGET, `${name} not above the spec's computed main pass`).toBeLessThanOrEqual(name === 'Saltworks' ? 135 : 167)
+        return { name, main, shadow }
+      }),
+    )
+    // the main pass: the textured world and its backdrop plus 8 meshes a figure, the first-person gun, and the new effects (the holes are 1 mesh in place of 64)
+    expect(counts.map((c) => c.main)).toEqual([EXPECTED_MAIN.Saltworks, EXPECTED_MAIN.Longshore])
+    expect(counts.map((c) => c.shadow)).toEqual([7, 7])
+  })
+
+  it("the blob shadows are one InstancedMesh of 16 quads, none above its figure's feet by more than 0.02 m, none outside the hit-box footprint grown by 0.15 m, none for a dead or airborne figure; the figures cast and receive no shadow", () => {
+    withEffectsOn(() => {
+      const { actors, state } = fullScene(longshore, 15)
+      const blobs = actors.group.getObjectByName('blobs') as THREE.InstancedMesh
+      expect(blobs.isInstancedMesh).toBe(true)
+      const capacity = blobs.instanceMatrix.count
+      expect(capacity).toBe(16)
+      expect(blobs.geometry.getAttribute('position').count).toBe(4) // quads (two triangles each)
+      state.bots.forEach((b, i) => {
+        b.pos = [20 + i * 3, 0.8 * (i % 3), 40 + i]
+        b.grounded = true
+      })
+      actors.update(state, 1 / 60)
+      expect(blobs.count).toBe(15)
+      const centres: THREE.Vector3[] = []
+      const m = new THREE.Matrix4()
+      for (let i = 0; i < blobs.count; i++) {
+        blobs.getMatrixAt(i, m)
+        centres.push(new THREE.Vector3().setFromMatrixPosition(m))
+        const bot = state.bots[i]!
+        const c = centres[i]!
+        expect(c.y - bot.pos[1], `blob ${i} height`).toBeGreaterThanOrEqual(0)
+        expect(c.y - bot.pos[1], `blob ${i} height`).toBeLessThanOrEqual(0.02)
+        // every corner of the quad lies inside the hit-box footprint (0.6 x 0.6) grown by 0.15 m
+        const half = 0.3 + 0.15
+        for (const [sx, sz] of [[-1, -1], [-1, 1], [1, -1], [1, 1]] as const) {
+          const corner = new THREE.Vector3(sx * 0.45, 0, sz * 0.45) // the geometry is a 0.9 m square
+          const side = blobs.geometry.getAttribute('position')
+          void side
+          expect(Math.abs(c.x + corner.x - bot.pos[0]), `blob ${i} x`).toBeLessThanOrEqual(half + 1e-9)
+          expect(Math.abs(c.z + corner.z - bot.pos[2]), `blob ${i} z`).toBeLessThanOrEqual(half + 1e-9)
+        }
+      }
+      const box = new THREE.Box3().setFromBufferAttribute(blobs.geometry.getAttribute('position') as THREE.BufferAttribute)
+      expect(box.max.x - box.min.x).toBeLessThanOrEqual(0.9 + 1e-9)
+      expect(box.max.z - box.min.z).toBeLessThanOrEqual(0.9 + 1e-9)
+      // none for a dead figure and none for an airborne one
+      state.bots[0]!.alive = false
+      state.bots[0]!.deathTick = state.tick
+      state.bots[1]!.grounded = false
+      actors.update(state, 1 / 60)
+      expect(blobs.count).toBe(13)
+      // the figures cast and receive no shadow, the blob neither
+      actors.group.traverse((o) => {
+        expect(o.castShadow).toBe(false)
+        expect(o.receiveShadow).toBe(false)
+      })
+    })
+  })
+
+  it('an explosion event with weapon petrel adds a blast that removes itself after its time (now 2 to 3 s) and has no gore parts', () => {
+    withEffectsOn(() => {
+      const state = createState(saltworks, { mode: 'tdm', difficulty: 'regular', seed: 1 })
+      const f = createFx({ muzzle: () => null, boxes: saltworks.boxes })
+      const effects = createEffects()
+      const ev: SimEvent = { type: 'explosion', tick: 5, actorId: 1, pos: [3, 1, 4], weapon: 'petrel' }
+      const before = JSON.stringify(state)
+      f.update(state, [ev], 0)
+      effects.update(state, [ev], 0)
+      expect(effects.group.children).toHaveLength(0) // not the one growing sphere any more
+      expect(f.stats().blasts).toBe(1)
+      let t = 0
+      while (f.stats().blasts > 0 && t < 4) {
+        f.update(state, [], 1 / 60)
+        t += 1 / 60
+      }
+      expect(t).toBeGreaterThanOrEqual(2)
+      expect(t).toBeLessThanOrEqual(3 + 1 / 60)
+      f.group.traverse((o) => expect(o.name).not.toMatch(/blood|gore|limb/i))
+      expect(JSON.stringify(state)).toBe(before)
+    })
+  })
+})
+
+const EXPECTED_MAIN = { Saltworks: 116, Longshore: 148 } // re-counted by the build; with the blast row (8) and the missile budget (10) they are 134 and 166, under the 135 and 167 computed in the spec

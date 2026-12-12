@@ -8,6 +8,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { saltworks } from '../map/saltworks'
 import { root } from '../testing/files'
 import { stubTextures } from '../testing/scenes'
+import { longshore } from '../map/longshore'
+import { ATLAS } from './gentex'
+import { contactGrid } from './detail'
 import { buildScene } from './scene'
 import { MK } from './surface'
 import { FIGURE_DETAIL, loadFigureDetail, loadWorldTextures, resetTextureCache, WORLD, type WorldTextures } from './world'
@@ -32,6 +35,24 @@ const FILES: [string, number, string][] = [
   ['dry_ground_01/dry_ground_01_nor_gl_1k.jpg', 243523, '8faf30f0656721f861dba573006c3f90e38fcda8dad481d2369145b114c6b45e'],
   ['dry_ground_01/dry_ground_01_arm_1k.jpg', 184324, 'e6627e56850bf5021162081bbd886fbb38465850dbcee854b9b5deedfb2c3fed'],
 ]
+/** The 12 files of the four new sets (BL-110, BL-111): path under `public/textures/world/`, size in bytes and sha256 (from the Poly Haven download manifest of 2026-12-10). */
+const NEW_FILES: [string, number, string][] = [
+  ['red_brick_03/red_brick_03_diff_1k.jpg', 694500, '9c58254c099b2d211478f50a427fcdde622af24249ff2e94da41fb836f8c857f'],
+  ['red_brick_03/red_brick_03_nor_gl_1k.jpg', 955430, '9bfd45e24720d851017c1e1678b70219c72239b2ac6b25e11d57d458bdab8503'],
+  ['red_brick_03/red_brick_03_arm_1k.jpg', 162734, '31d8d33a9c44af49cd082eae8f49016aaca6d55f2fd80be2183e2ba9185bd8cf'],
+  ['yellow_plaster/yellow_plaster_diff_1k.jpg', 376961, '5e67931012314b632569864200881850b67337360059f995e487f94f594c9353'],
+  ['yellow_plaster/yellow_plaster_nor_gl_1k.jpg', 522586, '785d8a69535fbae8c38aa80f086c3963f22fbff014638b122368bd7b0aa491ee'],
+  ['yellow_plaster/yellow_plaster_arm_1k.jpg', 113469, '36f50193778527dc668989724250198870ce03de08b8c7d1abfc96f07bea9a3c'],
+  ['asphalt_02/asphalt_02_diff_1k.jpg', 731707, '1aa5ce99f58a625c71d48cfc3e68b65ca85ccb00f39e045c0a928608a0ea25ed'],
+  ['asphalt_02/asphalt_02_nor_gl_1k.jpg', 1240122, '42a1c381b53204e83a982db2864479a30bc127bbdeebb1006f8ee51bff099df3'],
+  ['asphalt_02/asphalt_02_arm_1k.jpg', 296770, '56bd8e591a3db579846fcb5185f60b0651e0bd4ea85c3529c339e6746243c9cf'],
+  ['concrete_floor_worn_001/concrete_floor_worn_001_diff_1k.jpg', 118806, '6e40c0fc908f4d66431836f5abe203f3a4eb064e88824378a91a46a26e2f464c'],
+  ['concrete_floor_worn_001/concrete_floor_worn_001_nor_gl_1k.jpg', 110906, '523bd94a1be5dd2f11c2ae2b7d7c77445cf5bd9e41604db515a7c8364dcba067'],
+  ['concrete_floor_worn_001/concrete_floor_worn_001_arm_1k.jpg', 152919, 'b21e63637d04b969894bd40a45df185d77671ed74b8955cd6e403c34ed465043'],
+]
+const NEW_PACK_BYTES: Record<string, number> = { red_brick_03: 1_812_664, yellow_plaster: 1_013_016, asphalt_02: 2_268_599, concrete_floor_worn_001: 382_631 }
+/** BL-108: the sky picture, the one Radiance file: path under `public/textures/world/`, size in bytes and sha256 (from the download manifest). */
+const SKY_FILE = ['kloofendal_48d_partly_cloudy_puresky/kloofendal_48d_partly_cloudy_puresky_1k.hdr', 1_435_119, 'fd94c84997b8a3c353b62c2125a9b44e19509956986a126e472684432a02d798'] as const
 /** Bytes of the 3 files of each material, as the table of the spec gives them. */
 const PACK_BYTES: Record<string, number> = { plastered_wall_04: 939_023, corrugated_iron_03: 1_326_557, blue_metal_plate: 1_053_858, wood_planks_grey: 540_896, dry_ground_01: 1_032_646 }
 
@@ -63,9 +84,9 @@ function jpegFrame(file: string): { width: number; height: number; bits: number 
 }
 
 describe('the world image files (BL-105)', () => {
-  it('public/textures/world holds exactly the 15 files of the table, CREDITS.md lists each with its source page, direct URL, size and sha256, and every size and sha256 matches the file on disk', () => {
+  it('public/textures/world holds exactly the 15 files of the table (and the 12 of BL-110 and the sky), CREDITS.md lists each with its source page, direct URL, size and sha256, and every size and sha256 matches the file on disk', () => {
     const onDisk = (fs.readdirSync(WORLD_DIR, { recursive: true }) as string[]).filter((f) => fs.statSync(path.join(WORLD_DIR, f)).isFile()).sort()
-    expect(onDisk).toEqual([...FILES.map(([f]) => f), 'CREDITS.md'].sort())
+    expect(onDisk).toEqual([...FILES.map(([f]) => f), ...NEW_FILES.map(([f]) => f), SKY_FILE[0], 'CREDITS.md'].sort()) // the 15 jpg, the 12 of BL-110, the one HDR (BL-108) and the licence file
     const credits = fs.readFileSync(path.join(WORLD_DIR, 'CREDITS.md'), 'utf8')
     expect(credits).toContain('CC0')
     expect(credits).toContain('https://polyhaven.com/license')
@@ -86,25 +107,80 @@ describe('the world image files (BL-105)', () => {
     expect(perPack).toEqual(PACK_BYTES)
   })
 
-  it('every file is a 1024 x 1024 8-bit JPEG (read from the SOF marker) and the sum of the sizes is at most 5,242,880 bytes (now 4,892,980)', () => {
+  it('every jpg is a 1024 x 1024 8-bit JPEG (read from the SOF marker), the hdr a 1024 x 512 Radiance file, and the sum of the files under public/textures/world and public/audio is at most 13,000,000 bytes (now 11,805,009 with no audio yet)', () => {
     let sum = 0
-    for (const [file, bytes] of FILES) {
+    for (const [file, bytes] of [...FILES, ...NEW_FILES]) {
       expect(jpegFrame(path.join(WORLD_DIR, file)), file).toEqual({ width: 1024, height: 1024, bits: 8 })
       sum += bytes
     }
-    expect(sum).toBe(4_892_980)
-    expect(sum).toBeLessThanOrEqual(5_242_880)
-    expect(Object.values(PACK_BYTES).reduce((a, b) => a + b, 0)).toBe(sum)
+    expect(sum).toBe(4_892_980 + 5_476_910)
+    expect(Object.values(PACK_BYTES).reduce((a, b) => a + b, 0) + Object.values(NEW_PACK_BYTES).reduce((a, b) => a + b, 0)).toBe(sum)
+    const audio = path.join(root, 'public/audio')
+    const audioBytes = fs.existsSync(audio) ? (fs.readdirSync(audio, { recursive: true }) as string[]).reduce((n, f) => n + (fs.statSync(path.join(audio, f)).isFile() ? fs.statSync(path.join(audio, f)).size : 0), 0) : 0
+    const download = sum + SKY_FILE[1] + audioBytes
+    expect(download).toBe(11_805_009 + audioBytes)
+    expect(download).toBeLessThanOrEqual(13_000_000)
   })
 
-  it('graphics memory computed from the headers (width x height x 4 x 4/3 per map, 15 maps) is 83,886,080 bytes and at most 94,371,840', () => {
+  it('graphics memory of the world textures of BL-105 to BL-111, from the headers for the 27 maps and from the code constants for the sky, the decal atlas and the contact grid, is 159,065,451 bytes on Longshore and at most 167,772,160', () => {
     let bytes = 0
-    for (const [file] of FILES) {
+    for (const [file] of [...FILES, ...NEW_FILES]) {
       const { width, height } = jpegFrame(path.join(WORLD_DIR, file))
       bytes += width * height * 4 * (4 / 3)
     }
-    expect(Math.round(bytes)).toBe(83_886_080)
-    expect(bytes).toBeLessThanOrEqual(94_371_840)
+    expect(Math.round(bytes), 'the 27 maps with mips').toBe(150_994_944)
+    const grid = contactGrid(longshore)
+    const sky = 1024 * 512 * 8 // half-float RGBA, no mips
+    const atlas = Math.round(ATLAS.size[0] * ATLAS.size[1] * 4 * (4 / 3)) // RGBA8 with mips
+    const total = Math.round(bytes) + sky + atlas + grid.w * grid.h // R8 contact grid, no mips
+    expect([sky, atlas, grid.w * grid.h]).toEqual([4_194_304, 2_796_203, 1_080_000])
+    expect(total).toBe(159_065_451)
+    expect(total).toBeLessThanOrEqual(167_772_160)
+  })
+
+  it('public/textures/world holds the 12 new jpg files of the table and CREDITS.md lists each with source page, direct URL, size and sha256, each size and sha256 matches the file on disk, each is a 1024 x 1024 8-bit JPEG', () => {
+    const credits = fs.readFileSync(path.join(WORLD_DIR, 'CREDITS.md'), 'utf8')
+    expect(NEW_FILES).toHaveLength(12)
+    expect(credits).toContain('Rob Tuytel')
+    for (const [file, bytes, hash] of NEW_FILES) {
+      const pack = file.split('/')[0]!
+      const row = credits.split('\n').find((l) => l.includes(`world/${file}`))
+      expect(row, `${file} is listed in CREDITS.md`).toBeDefined()
+      expect(row, `${file} source page`).toContain(`https://polyhaven.com/a/${pack}`)
+      expect(row, `${file} direct URL`).toContain(`https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/${file}`)
+      expect(row, `${file} size`).toContain(`| ${bytes} |`)
+      expect(row, `${file} sha256`).toContain(hash)
+      const disk = path.join(WORLD_DIR, file)
+      expect(fs.statSync(disk).size, `${file} size on disk`).toBe(bytes)
+      expect(sha256(disk), `${file} sha256 on disk`).toBe(hash)
+      expect(jpegFrame(disk), file).toEqual({ width: 1024, height: 1024, bits: 8 })
+    }
+  })
+})
+
+describe('the sky file (BL-108)', () => {
+  it('the HDR file is a Radiance file ("#?RADIANCE" header, 1024 x 512), its size (1,435,119) and sha256 (the full value in "File" above) are pinned in the test and match the CREDITS.md of the folder', () => {
+    const [file, bytes, hash] = SKY_FILE
+    const disk = path.join(WORLD_DIR, file)
+    const head = fs.readFileSync(disk).subarray(0, 120).toString('latin1')
+    expect(head.startsWith('#?RADIANCE')).toBe(true)
+    expect(head).toContain('FORMAT=32-bit_rle_rgbe')
+    expect(head).toContain('-Y 512 +X 1024') // 1024 x 512
+    expect(fs.statSync(disk).size).toBe(bytes)
+    expect(sha256(disk)).toBe(hash)
+    expect(WORLD.sky).toEqual({ pack: 'kloofendal_48d_partly_cloudy_puresky', file: 'kloofendal_48d_partly_cloudy_puresky_1k.hdr' })
+    expect(file).toBe(`${WORLD.sky.pack}/${WORLD.sky.file}`)
+    const credits = fs.readFileSync(path.join(WORLD_DIR, 'CREDITS.md'), 'utf8')
+    const row = credits.split('\n').find((l) => l.includes(`world/${file}`))
+    expect(row, 'the HDR is listed in CREDITS.md').toBeDefined()
+    expect(row).toContain('https://polyhaven.com/a/kloofendal_48d_partly_cloudy_puresky')
+    expect(row).toContain('https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/kloofendal_48d_partly_cloudy_puresky_1k.hdr')
+    expect(row).toContain(`| ${bytes} |`)
+    expect(row).toContain(hash)
+    expect(credits).toContain('Greg Zaal')
+    expect(credits).toContain('Jarod Guest')
+    // 1024 x 512 half-float RGBA: 8 bytes a texel, no mips
+    expect(1024 * 512 * 8).toBe(4_194_304)
   })
 })
 
@@ -148,6 +224,16 @@ describe('WORLD and the loader (BL-105)', () => {
     vi.restoreAllMocks()
   })
 
+  it('WORLD pins pack, tile, contrast, AO strength, mean and norm of the 4 new sets (measured in the build from every pixel, linear light) and the BL-110 and BL-111 switches', () => {
+    expect([WORLD.grime, WORLD.puddles]).toEqual([true, true])
+    expect(WORLD.materials.brick).toMatchObject({ pack: 'red_brick_03', tile: 1.0, contrast: 1.25, ao: 0.9, mean: [0.15497, 0.09969, 0.08316], norm: [1.03, 1.068, 1.0849], flatten: 6 })
+    expect(WORLD.materials.plaster).toMatchObject({ pack: 'yellow_plaster', tile: 2.0, contrast: 1.5, ao: 0.9, mean: [0.26052, 0.18881, 0.07453], norm: [1.0033, 1.0034, 1.0044], flatten: 5 })
+    expect(WORLD.materials.asphalt).toMatchObject({ pack: 'asphalt_02', tile: 3.0, contrast: 1.35, ao: 0.8, mean: [0.11198, 0.11036, 0.09824], norm: [1.0696, 1.07, 1.0775] })
+    expect(WORLD.materials.apron).toMatchObject({ pack: 'concrete_floor_worn_001', tile: 3.0, contrast: 1.5, ao: 0.8, mean: [0.09321, 0.09427, 0.08907], norm: [1.0028, 1.0029, 1.0034] })
+    // the real tile sizes of the scans: brick 1 m, plaster 2 m, asphalt 3 m, worn concrete 3 m
+    expect(['brick', 'plaster', 'asphalt', 'apron'].map((k) => WORLD.materials[k as 'brick'].tile)).toEqual([1, 2, 3, 3])
+  })
+
   it('WORLD pins every number of BL-105 and BL-106: pack, tile, contrast, AO strength, mean and norm per material, the flatten level `uFlatten` (5 for concrete and ground, 0 for container, metal and wood), the 10 s limit, anisotropy 8, WORLD.enabled true', () => {
     const want = {
       concrete: { pack: 'plastered_wall_04', tile: 3.2, contrast: 1.5, ao: 0.9, flatten: 5, mean: [0.26636, 0.2554, 0.24444], norm: [1, 1, 1] },
@@ -155,6 +241,11 @@ describe('WORLD and the loader (BL-105)', () => {
       metal: { pack: 'blue_metal_plate', tile: 2.5, contrast: 1.5, ao: 0.8, flatten: 0, mean: [0.02339, 0.04937, 0.07362], norm: [1.0748, 1.0203, 1.0107] },
       wood: { pack: 'wood_planks_grey', tile: 1.5, contrast: 1.8, ao: 0.8, flatten: 0, mean: [0.06371, 0.06067, 0.0531], norm: [1.0975, 1.1009, 1.1174] },
       ground: { pack: 'dry_ground_01', tile: 4.0, contrast: 1.1, ao: 0.7, flatten: 5, mean: [0.23879, 0.19997, 0.14764], norm: [1.0048, 1.0048, 1.0047] },
+      // BL-110 and BL-111 (measured in the build from every pixel, linear light: scratch script measure-sets.mjs; tiles are the real sizes of the scans)
+      brick: { pack: 'red_brick_03', tile: 1.0, contrast: 1.25, ao: 0.9, flatten: 6, mean: [0.15497, 0.09969, 0.08316], norm: [1.03, 1.068, 1.0849] },
+      plaster: { pack: 'yellow_plaster', tile: 2.0, contrast: 1.5, ao: 0.9, flatten: 5, mean: [0.26052, 0.18881, 0.07453], norm: [1.0033, 1.0034, 1.0044] },
+      asphalt: { pack: 'asphalt_02', tile: 3.0, contrast: 1.35, ao: 0.8, flatten: 0, mean: [0.11198, 0.11036, 0.09824], norm: [1.0696, 1.07, 1.0775] },
+      apron: { pack: 'concrete_floor_worn_001', tile: 3.0, contrast: 1.5, ao: 0.8, flatten: 0, mean: [0.09321, 0.09427, 0.08907], norm: [1.0028, 1.0029, 1.0034] },
     }
     for (const [name, w] of Object.entries(want)) expect(WORLD.materials[name as keyof typeof want], name).toMatchObject(w)
     expect(Object.keys(WORLD.materials)).toEqual(Object.keys(want))
@@ -177,13 +268,16 @@ describe('WORLD and the loader (BL-105)', () => {
     return { urls, loader: (url) => (urls.push(url), Promise.resolve(new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1))) }
   }
 
-  it('loadWorldTextures({ loader: stub }) gives 15 textures (diffuse SRGBColorSpace; normal and arm NoColorSpace; RepeatWrapping; mipmaps on; anisotropy 8), resolves null with exactly one console.warn when one file fails and when a never-resolving stub passes the limit (the test passes timeoutMs 20, so no fake timer is needed), and never throws; resetTextureCache() runs in beforeEach, and a second call without a reset asks the stub loader for no file twice', async () => {
+  it('loadWorldTextures({ loader: stub }) gives 27 textures (diffuse SRGBColorSpace; normal and arm NoColorSpace; RepeatWrapping; mipmaps on; anisotropy 8), resolves null with exactly one console.warn when one file fails and when a never-resolving stub passes the limit (the test passes timeoutMs 20, so no fake timer is needed), and never throws; resetTextureCache() runs in beforeEach, and a second call without a reset asks the stub loader for no file twice', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const ok = recording()
     const set = (await loadWorldTextures({ loader: ok.loader }))!
     expect(set).not.toBeNull()
-    expect(Object.keys(set)).toEqual(['concrete', 'container', 'metal', 'wood', 'ground'])
-    for (const m of Object.values(set)) {
+    expect(Object.keys(set)).toEqual(['concrete', 'container', 'metal', 'wood', 'ground', 'brick', 'plaster', 'asphalt', 'apron', 'sky']) // the sky picture of BL-108 is the 16th file
+    const { sky, ...maps } = set
+    // the sky: no mips, linear, repeats in the azimuth only
+    expect([sky!.generateMipmaps, sky!.minFilter, sky!.magFilter, sky!.wrapS, sky!.wrapT]).toEqual([false, THREE.LinearFilter, THREE.LinearFilter, THREE.RepeatWrapping, THREE.ClampToEdgeWrapping])
+    for (const m of Object.values(maps)) {
       expect(m.diff.colorSpace).toBe(THREE.SRGBColorSpace)
       expect(m.nor.colorSpace).toBe(THREE.NoColorSpace)
       expect(m.arm.colorSpace).toBe(THREE.NoColorSpace)
@@ -195,12 +289,12 @@ describe('WORLD and the loader (BL-105)', () => {
         expect(t.anisotropy).toBe(8)
       }
     }
-    expect(new Set(Object.values(set).flatMap((m) => [m.diff, m.nor, m.arm])).size).toBe(15)
-    expect(ok.urls).toHaveLength(15)
+    expect(new Set(Object.values(maps).flatMap((m) => [m.diff, m.nor, m.arm])).size).toBe(27)
+    expect(ok.urls).toHaveLength(28)
     // the same files again, no reset: the table answers, the loader is not asked for any file twice
     expect(await loadWorldTextures({ loader: ok.loader })).not.toBeNull()
-    expect(ok.urls).toHaveLength(15)
-    expect(new Set(ok.urls).size).toBe(15)
+    expect(ok.urls).toHaveLength(28)
+    expect(new Set(ok.urls).size).toBe(28)
     expect(warn).not.toHaveBeenCalled()
 
     // one file fails: null and exactly one warning, no throw (the failed file leaves the table, so a later call asks again)
@@ -209,10 +303,10 @@ describe('WORLD and the loader (BL-105)', () => {
     const failOne = (url: string): Promise<THREE.Texture> => (url.includes('wood_planks_grey_nor_gl') ? Promise.reject(new Error('404')) : failing.loader(url))
     expect(await loadWorldTextures({ loader: failOne })).toBeNull()
     expect(warn).toHaveBeenCalledTimes(1)
-    // no reset: the 14 files that loaded were freed with the failed call (code review 2, C2), the rejected one left the table, so a later call asks for all 15
+    // no reset: the 27 files that loaded were freed with the failed call (code review 2, C2), the rejected one left the table, so a later call asks for all 28
     const retry = recording()
     expect(await loadWorldTextures({ loader: retry.loader })).not.toBeNull()
-    expect(retry.urls).toHaveLength(15)
+    expect(retry.urls).toHaveLength(28)
 
     // nothing ever answers: null after the limit, one warning
     resetTextureCache()
@@ -242,10 +336,10 @@ describe('WORLD and the loader (BL-105)', () => {
     const failWood = (url: string): Promise<THREE.Texture> => (url.includes('wood_planks_grey_nor_gl') ? Promise.reject(new Error('404')) : answering(second)(url))
     expect(await loadWorldTextures({ loader: failWood })).toBeNull()
     expect(disposed).not.toContain(plate)
-    expect(disposed).toHaveLength(13) // 14 files answered, the plate was already in the table and held
+    expect(disposed).toHaveLength(26) // 27 files answered (the sky among them), the plate was already in the table and held
     const third: string[] = []
     const world = (await loadWorldTextures({ loader: answering(third) }))!
-    expect(third).toHaveLength(14) // all but the plate
+    expect(third).toHaveLength(27) // all but the plate
     expect(third).not.toContain(plate)
     expect(world.metal.nor).toBe(figures.met)
 
@@ -254,10 +348,10 @@ describe('WORLD and the loader (BL-105)', () => {
     disposed.length = 0
     const hang = (url: string): Promise<THREE.Texture> => (url.includes('wood_') ? new Promise<THREE.Texture>(() => undefined) : answering([])(url))
     expect(await loadWorldTextures({ loader: hang, timeoutMs: 20 })).toBeNull()
-    expect(disposed).toHaveLength(12) // 15 files, 3 of wood never answered
+    expect(disposed).toHaveLength(25) // 28 files, 3 of wood never answered
     const retry: string[] = []
     expect(await loadWorldTextures({ loader: answering(retry) })).not.toBeNull()
-    expect(retry).toHaveLength(15)
+    expect(retry).toHaveLength(28)
   })
 
   it('a call that fails because one file rejected, while another file is still pending, leaves the pending file in the table: it is not asked for again and is reused when it answers late (only a timeout clears pending files)', async () => {
@@ -282,7 +376,7 @@ describe('WORLD and the loader (BL-105)', () => {
   it('the texture URLs: every URL the stub loader is asked for starts with `textures/world/` (BL-107: `textures/figures/`), has no leading slash and no `public/`, and, with its first `textures/` segment read as the folder `public/textures/`, names a file that exists (15 of 15 for the world, 4 of 4 for the figures)', async () => {
     const rec = recording()
     expect(await loadWorldTextures({ loader: rec.loader })).not.toBeNull()
-    expect(rec.urls).toHaveLength(15)
+    expect(rec.urls).toHaveLength(28) // the 27 maps and the sky file
     for (const url of rec.urls) {
       expect(url.startsWith('textures/world/'), url).toBe(true)
       expect(url.startsWith('/'), url).toBe(false)
@@ -349,7 +443,7 @@ describe('WORLD and the loader (BL-105)', () => {
     const world = (await loadWorldTextures({ loader: shared.loader }))!
     const figures = (await loadFigureDetail({ loader: shared.loader }))!
     expect(shared.urls.filter((u) => u.endsWith('blue_metal_plate_nor_gl_1k.jpg'))).toHaveLength(1)
-    expect(shared.urls).toHaveLength(15 + 4)
+    expect(shared.urls).toHaveLength(28 + 4)
     expect(figures.met).toBe(world.metal.nor)
   })
 
@@ -389,4 +483,36 @@ describe('WORLD and the loader (BL-105)', () => {
     expect(today.contactTexture).toBeNull()
     expect(today.scene.children.some((o) => o.userData.trim)).toBe(false)
   })
+})
+
+/** BL-112: the 9 BigSoundBank files of `public/audio/`: name, size in bytes and sha256 (the download manifest of 2026-12-10). The 45 Kenney clips are not here yet. */
+const AUDIO_DIR = path.join(root, 'public/audio')
+const AUDIO_FILES: [string, number, string][] = [
+  ['shot_rifle.ogg', 56599, '5ec1e7d51215f208690efeaa1142ed759f211cff097d7ad117da1f1cbaccfaae'],
+  ['shot_smg.ogg', 56399, 'd6c7335eee9ad3c686c6a659d402c21fcdc33dc5cdedf0ceec6f8bfffede8799'],
+  ['shot_pistol.ogg', 52698, 'ab2231339d7e718d73093f3bfe6141b490f7bf7967c1b66cf0678b36f51b0bb9'],
+  ['shot_shotgun.ogg', 11211, 'cc567a0d02eb03b50844f27ab1bdc290bd5b4e7cce3e9a149bfeaa77f07d4e3e'],
+  ['blast_near.ogg', 11257, '391364c45297eabf75e25932435f48c4635e19c22668fc4fbd2823d6d864b55c'],
+  ['blast_far.ogg', 21163, '8d3f0a80ccb6e9ae547e4df36bd9b4f596274769342cbce5feb52d6a9de5094e'],
+  ['mag_in.ogg', 21900, 'ae73d0dd9a102f855f68657a8a70642bb6419f676969cd00c58b3f2713685df0'],
+  ['bolt.ogg', 20039, '5b6b23f76c7ac5c62eb51fcfbb729306b0ed098d74854fa851b81bf7ceeb3dee'],
+  ['casing.ogg', 19197, '0bdca12480aae9bc5c5ee4dde337a723cd2b82f8fc18f7a04d0f97f862f20e8d'],
+]
+
+describe('the audio files (BL-112)', () => {
+  it('the 9 BigSoundBank files are on disk (names without a brand), every size and sha256 matches the table pinned here (the credits carry none), the 9 sum to 270,463 bytes, each starts with the Ogg capture pattern', () => {
+    const onDisk = (fs.readdirSync(AUDIO_DIR) as string[]).filter((f) => f.endsWith('.ogg')).sort()
+    expect(onDisk).toEqual(AUDIO_FILES.map(([f]) => f).sort())
+    let sum = 0
+    for (const [file, bytes, hash] of AUDIO_FILES) {
+      const disk = path.join(AUDIO_DIR, file)
+      expect(fs.statSync(disk).size, `${file} size`).toBe(bytes)
+      expect(sha256(disk), `${file} sha256`).toBe(hash)
+      expect(fs.readFileSync(disk).subarray(0, 4).toString('latin1'), file).toBe('OggS')
+      sum += bytes
+    }
+    expect(sum).toBe(270_463)
+  })
+  // waits for the owner's Kenney zip: the 45 clips, their official sizes and sha256 are pinned here when the files are dropped in
+  it.todo("public/audio holds exactly the 54 files, every size and sha256 matches the table pinned in the test (the credits carry none), the sum is 627,873 bytes unless the official Kenney sizes differ (then the new sum) (waits for the owner's Kenney zip)")
 })

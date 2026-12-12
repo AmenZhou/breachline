@@ -2,10 +2,17 @@
 // fog, surface detail, shadows) is BL-102; its numbers are in look.ts.
 import * as THREE from 'three'
 import type { MapData } from '../map/map'
-import { buildTrims, contactGrid, contactTexture, groundGeometry, seamMasks } from './detail'
-import { applySurfaceDetail, createSky, hash, LOOK, sunDirection, shadowHalfExtent } from './look'
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
+import { assignKinds, buildDressing, buildTrims, contactGrid, contactTexture, groundGeometry, seamMasks } from './detail'
+import { BACKDROP, backdropKind, buildBackdrop, seaMaterial } from './backdrop'
+import { glassMaterial } from './glass'
+import { makeAtlas } from './gentex'
+import { applySurfaceDetail, createSky, hash, LOOK, sunDirection, shadowHalfExtent, worldSunDirection } from './look'
+import { createHdrSky, skyUniforms } from './sky'
+import { buildDecals } from './staticdecals'
 import { figureMaterial } from './surface'
-import { type FigureDetail, WORLD, type WorldMaterial, type WorldTextures, worldMaterial, worldTexturesComplete } from './world'
+import { type FigureDetail, WORLD, type WorldMaterial, type WorldTextures, worldMaterial, worldSky, worldTexturesComplete } from './world'
+import { zonesOf } from './zones'
 
 const POINT_COLORS = { A: 0x5b8db8, B: 0xd8d8d8, C: 0xd9822b }
 
@@ -22,8 +29,10 @@ export interface BuiltScene {
   scene: THREE.Scene
   /** One instance per map box, in the same order as `map.boxes` (entry i is box i). One InstancedMesh per material. */
   boxInstances: BoxInstance[]
-  /** The baked ground-contact grid of BL-106, which `createRenderer` uploads with the 15 files; null without textures. */
+  /** The baked ground-contact grid of BL-106, which `createRenderer` uploads with the 27 files; null without textures. */
   contactTexture: THREE.DataTexture | null
+  /** The decal atlas of BL-111 (drawn in code), uploaded with the files; null when the map has no decals. */
+  decalAtlas: THREE.Texture | null
 }
 
 /** Puts the sky dome on the camera. Called once per frame after `applyCamera` and before `renderer.render`. */
@@ -75,28 +84,35 @@ export function precompileScene(
 }
 
 /**
- * The world scene. With the 15 textures of BL-105 (and `WORLD.enabled`) the ground, concrete, container, metal and wood take the textured
+ * The world scene. With the 27 textures of BL-105, BL-110 and BL-111 (and `WORLD.enabled`) the ground, concrete, container, metal and wood take the textured
  * material, the ground has a hole in each building footprint and the trim mesh of BL-106 is added; a null set, or none, gives BL-102's scene.
  */
 export function buildScene(map: MapData, textures: WorldTextures | null = null): BuiltScene {
   const world = worldTexturesComplete(textures) && WORLD.enabled ? textures : null
+  // BL-108: with the sky picture the dome, the light and the fog are the photographed sky's; without it BL-102's gradient look (H6)
+  const skyTexture = worldSky(textures)
+  const fog = skyTexture ? LOOK.world.fog : LOOK.fog
+  const towardsSun = skyTexture ? worldSunDirection() : sunDirection()
   const scene = new THREE.Scene()
   scene.background = null // the sky dome draws the sky
-  scene.fog = new THREE.Fog(LOOK.fog.color, LOOK.fog.near, LOOK.fog.far)
-  const sky = createSky()
+  scene.fog = new THREE.Fog(fog.color, fog.near, fog.far)
+  const skyU = skyTexture ? skyUniforms(skyTexture) : null
+  const sky = skyTexture && skyU ? createHdrSky(skyTexture, skyU) : createSky()
   scene.userData.sky = sky
   scene.add(sky)
 
   const { min, max } = map.bounds
   const cx = (min[0] + max[0]) / 2
   const cz = (min[2] + max[2]) / 2
-  scene.add(new THREE.HemisphereLight(LOOK.hemisphere.sky, LOOK.hemisphere.ground, LOOK.hemisphere.intensity))
-  const sun = new THREE.DirectionalLight(LOOK.sun.color, LOOK.sun.intensity)
-  sun.position.copy(sunDirection().multiplyScalar(LOOK.sun.distance)).add(new THREE.Vector3(cx, 0, cz))
+  const hemi = skyTexture ? LOOK.world.hemisphere : LOOK.hemisphere
+  const sunLook = skyTexture ? LOOK.world.sun : LOOK.sun
+  scene.add(new THREE.HemisphereLight(hemi.sky, hemi.ground, hemi.intensity))
+  const sun = new THREE.DirectionalLight(sunLook.color, sunLook.intensity)
+  sun.position.copy(towardsSun.clone().multiplyScalar(LOOK.sun.distance)).add(new THREE.Vector3(cx, 0, cz))
   sun.target.position.set(cx, 0, cz)
   scene.add(sun, sun.target) // a light's target outside the scene keeps its matrix at the origin
   if (LOOK.shadows) {
-    const half = shadowHalfExtent(map)
+    const half = shadowHalfExtent(map, towardsSun)
     const sh = LOOK.shadow
     sun.castShadow = true
     sun.shadow.mapSize.set(sh.mapSize, sh.mapSize)
@@ -107,12 +123,16 @@ export function buildScene(map: MapData, textures: WorldTextures | null = null):
     sun.shadow.radius = sh.radius
   }
 
+  // the two authored maps (Longshore, Saltworks) take the realism pass of BL-110 and BL-111 (wall kinds, zones, decals, dressing); a test map keeps the plain textured look
+  const authored = backdropKind(map) !== null
   const grid = world ? contactGrid(map) : null
   const contact = grid ? contactTexture(grid) : null
   let ground: THREE.Mesh
   if (world && grid && contact) {
     // the geometry is in world coordinates (a hole in each building footprint), so the mesh stays at the origin
-    ground = new THREE.Mesh(groundGeometry(map), worldMaterial('ground', 'ground', world, { texture: contact, rect: grid.rect }))
+    // BL-111: the zone list of the map (none for a map without a table: the ground is then the earth alone)
+    const zones = authored ? (zonesOf(map.id) ?? []) : []
+    ground = new THREE.Mesh(groundGeometry(map), worldMaterial('ground', 'ground', world, { texture: contact, rect: grid.rect }, null, { zones, skyRefl: LOOK.world.hemisphere.sky, palettes: [LOOK.palette.ground, LOOK.world.zones.asphalt, LOOK.world.zones.apron] }))
   } else {
     ground = new THREE.Mesh(new THREE.PlaneGeometry(max[0] - min[0], max[2] - min[2]), new THREE.MeshLambertMaterial({ color: LOOK.palette.ground }))
     applySurfaceDetail(ground.material as THREE.Material, 'ground')
@@ -125,44 +145,68 @@ export function buildScene(map: MapData, textures: WorldTextures | null = null):
 
   // One InstancedMesh per material (a unit cube scaled and placed per box), so 93 boxes cost 6 draw calls (BL-88).
   const unit = new THREE.BoxGeometry(1, 1, 1)
-  const names = [...new Set(map.boxes.map((b) => b.material))]
+  // BL-109: the four perimeter boxes are an InstancedMesh of their own (key 'perimeter'), drawn with the perimeter skin; with the backdrop off they stay concrete
+  const backdropOf = skyTexture && WORLD.skyline ? backdropKind(map) : null
+  // BL-110: the concrete boxes are split by wall kind (plain, brick, plaster; the perimeter boxes are the perimeter skin when the backdrop is on, plain concrete otherwise)
+  const kinds = world && authored ? assignKinds(map).kinds : null
+  const keyOf = (i: number): string => {
+    const k = kinds?.get(i)
+    if (k === 'perimeter') return backdropOf ? 'perimeter' : 'concrete'
+    return k && k !== 'plain' ? k : map.boxes[i]!.material
+  }
+  const waterOf = skyU ? backdropKind(map) : null
+  const names = [...new Set(map.boxes.map((_, i) => keyOf(i)))]
   const masks = world ? seamMasks(map.boxes) : []
   const meshes = new Map(
-    names.map((name) => {
-      const count = map.boxes.filter((b) => b.material === name).length
-      const color = (LOOK.palette as Record<string, number>)[name] ?? 0xff00ff
+    names.map((key) => {
+      const isPerimeter = key === 'perimeter'
+      const isKind = key === 'brick' || key === 'plaster'
+      const name = isPerimeter ? 'concrete' : key
+      const count = map.boxes.filter((_, i) => keyOf(i) === key).length
+      const color = (isKind ? LOOK.world.kinds[key] : undefined) ?? (skyTexture ? (LOOK.world.palette as Record<string, number>)[name] : undefined) ?? (LOOK.palette as Record<string, number>)[name] ?? 0xff00ff
       // glass (BL-85): translucent, both faces, no depth write so the wall behind shows; no surface detail, never a shadow
       const glass = name === 'glass'
       const textured = world !== null && Object.hasOwn(WORLD.materials, name) && name !== 'ground'
       let mat: THREE.Material
       let geometry = unit
       if (textured) {
-        mat = worldMaterial(name as WorldMaterial, 'box', world)
+        mat = isPerimeter
+          ? worldMaterial(backdropOf === 'longshore' ? 'container' : 'plaster', 'perimeter', world, null, BACKDROP.perimeter[backdropOf!])
+          : worldMaterial(name as WorldMaterial, 'box', world)
+        if (!isPerimeter) (mat as THREE.MeshStandardMaterial).color.setHex(color) // the palette of the look that is drawn (wood differs under the new light)
         // the flush-face mask of each instance goes on a clone of the unit box: the shared one would show it to every material
         geometry = unit.clone()
-        const aSeam = map.boxes.flatMap((b, i) => (b.material === name ? [masks[i]!] : []))
+        const aSeam = map.boxes.flatMap((_, i) => (keyOf(i) === key ? [masks[i]!] : []))
         geometry.setAttribute('aSeam', new THREE.InstancedBufferAttribute(Float32Array.from(aSeam), 1))
+      } else if (name === 'water' && world && skyU && waterOf) {
+        // BL-111: the interior water takes the sea's shader (static ripple, sky by fresnel, a glint) with a foam line at the edge of the box
+        mat = seaMaterial(skyU, BACKDROP[waterOf].deep, BACKDROP[waterOf].shallow, towardsSun, 1)
       } else {
+        // BL-117: with the world on the glass gains the sky reflection, the tint and the dirt (one more program, no texture); off, it is today's material
         mat = glass
-          ? new THREE.MeshLambertMaterial({ color, transparent: true, opacity: 0.3, side: THREE.DoubleSide, depthWrite: false })
+          ? world
+            ? glassMaterial(color, fog.color)
+            : new THREE.MeshLambertMaterial({ color, transparent: true, opacity: 0.3, side: THREE.DoubleSide, depthWrite: false })
           : new THREE.MeshLambertMaterial({ color })
         if (!glass) applySurfaceDetail(mat, 'box')
       }
       const mesh = new THREE.InstancedMesh(geometry, mat, count)
-      mesh.userData.material = name
+      mesh.userData.material = isKind ? 'concrete' : name
+      mesh.userData.kind = isPerimeter ? 'perimeter' : isKind ? key : name === 'concrete' ? 'plain' : name
       // who casts and who receives: only the world (a shadow never shows where a soldier stands); water and glass cast none, glass receives none
       mesh.castShadow = LOOK.shadows && !glass && name !== 'water'
-      mesh.receiveShadow = LOOK.shadows && !glass
+      mesh.receiveShadow = LOOK.shadows && !glass && !(mat instanceof THREE.ShaderMaterial)
       scene.add(mesh)
-      return [name, mesh] as const
+      return [key, mesh] as const
     }),
   )
   const used = new Map<string, number>()
   const colour = new THREE.Color()
   const boxInstances = map.boxes.map((box, boxIndex): BoxInstance => {
-    const mesh = meshes.get(box.material)!
-    const instanceId = used.get(box.material) ?? 0
-    used.set(box.material, instanceId + 1)
+    const key = keyOf(boxIndex)
+    const mesh = meshes.get(key)!
+    const instanceId = used.get(key) ?? 0
+    used.set(key, instanceId + 1)
     const matrix = new THREE.Matrix4().compose(
       new THREE.Vector3((box.min[0] + box.max[0]) / 2, (box.min[1] + box.max[1]) / 2, (box.min[2] + box.max[2]) / 2),
       new THREE.Quaternion(),
@@ -171,7 +215,8 @@ export function buildScene(map: MapData, textures: WorldTextures | null = null):
     mesh.setMatrixAt(instanceId, matrix)
     // per-box colour, no extra draw call: a container takes one of the four container colours (brick, teal, mustard, off-white),
     // every other box a grey factor (a linear value, so setRGB; the container hexes go through setHex, which converts them)
-    if (box.material === 'container') colour.setHex(LOOK.containers[Math.floor(hash(boxIndex) * LOOK.containers.length)]!)
+    if (key === 'perimeter') colour.setRGB(1, 1, 1)
+    else if (box.material === 'container') colour.setHex(LOOK.containers[Math.floor(hash(boxIndex) * LOOK.containers.length)]!)
     else {
       const f = LOOK.instance.greyBase + LOOK.instance.greyRange * hash(boxIndex + LOOK.instance.greySeed)
       colour.setRGB(f, f, f)
@@ -193,14 +238,26 @@ export function buildScene(map: MapData, textures: WorldTextures | null = null):
     scene.add(disc)
   }
 
+  if (backdropOf && skyU) {
+    // BL-109: the apron, the sea and the skyline, outside the bounds, drawn before the dome
+    const b = buildBackdrop(map, backdropOf, skyU, towardsSun)
+    scene.add(b.apron, b.sea, b.skyline)
+  }
+  let decalAtlas: THREE.Texture | null = null
+  if (world && authored) {
+    // BL-111: stains, tyre marks, lane dashes, bay numbers and scraps, 5 mm above the ground: one mesh, one more draw call
+    decalAtlas = makeAtlas()
+    scene.add(buildDecals(map, zonesOf(map.id) ?? [], decalAtlas).mesh)
+  }
   if (world) {
     // BL-106: window and door frames, plinth, cornice, container castings and bars, and the indoor floors: one mesh, one draw call, never in
-    // boxInstances and never in the sim. It receives shadows and casts none.
-    const trim = new THREE.Mesh(buildTrims(map).geometry, worldMaterial('concrete', 'trim', world))
+    // boxInstances and never in the sim. It receives shadows and casts none. BL-110: the flush wall dressing is merged into it (same draw call).
+    const trims = buildTrims(map).geometry
+    const trim = new THREE.Mesh(authored ? mergeGeometries([trims, buildDressing(map).geometry], false) : trims, worldMaterial('concrete', 'trim', world))
     trim.castShadow = false
     trim.receiveShadow = LOOK.shadows
     trim.userData.trim = true
     scene.add(trim)
   }
-  return { scene, boxInstances, contactTexture: contact }
+  return { scene, boxInstances, contactTexture: contact, decalAtlas }
 }

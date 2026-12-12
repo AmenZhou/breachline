@@ -7,6 +7,7 @@
   "scripts": {
     "start": "node agent.js",
     "report": "node report.js",
+    "smoke": "node smoke.js",
     "install-browsers": "npx playwright install chromium"
   },
   "dependencies": {

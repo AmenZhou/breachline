@@ -1,0 +1,44 @@
+<!doctype html>
+<meta charset="utf-8">
+<script type="importmap">
+{ "imports": { "three": "https://breach.local/three/build/three.module.js", "three/examples/jsm/": "https://breach.local/three/examples/jsm/" } }
+</script>
+<script type="module">
+import * as THREE from 'three'
+import { HDRLoader } from 'three/examples/jsm/loaders/HDRLoader.js'
+const L = new HDRLoader().setDataType(THREE.FloatType)
+const tex = await L.loadAsync('https://breach.local/tex/kloofendal_48d_partly_cloudy_puresky/kloofendal_48d_partly_cloudy_puresky_1k.hdr')
+const { width: W, height: H, data } = tex.image
+const lum = (i) => 0.2126 * data[i * 4] + 0.7152 * data[i * 4 + 1] + 0.0722 * data[i * 4 + 2]
+// rows as stored in the texture (row 0 = bottom of the picture when flipY is true; we report both)
+let best = -1, bi = 0
+for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
+  let s = 0
+  for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) s += lum((y + dy) * W + x + dx)
+  if (s > best) { best = s; bi = y * W + x }
+}
+const bx = bi % W, by = Math.floor(bi / W)
+// weighted centroid of the pixels above 50% of the peak, in a 40 px window
+let sx = 0, sy = 0, sw = 0
+const peak = lum(bi)
+for (let y = by - 20; y <= by + 20; y++) for (let x = bx - 20; x <= bx + 20; x++) { if (x < 0 || y < 0 || x >= W || y >= H) continue; const l = lum(y * W + x); if (l > 0.5 * peak) { sx += x * l; sy += y * l; sw += l } }
+const cx = sx / sw, cy = sy / sw
+const rows = (y0, y1) => { let r = 0, g = 0, b = 0, n = 0, mx = 0; for (let y = y0; y < y1; y++) for (let x = 0; x < W; x++) { const i = y * W + x; r += data[i * 4]; g += data[i * 4 + 1]; b += data[i * 4 + 2]; n++; mx = Math.max(mx, lum(i)) } return { mean: [r / n, g / n, b / n].map((v) => +v.toFixed(4)), max: +mx.toFixed(3) } }
+// the data array: row 0 is the top of the image when the loader did not flip (flipY false) -- report which with flipY
+const out = {
+  W, H, flipY: tex.flipY, type: tex.type, sunPixel: [bx, by], peakLum: +peak.toFixed(1), centroid: [+cx.toFixed(2), +cy.toFixed(2)],
+  rowBlocks: Array.from({ length: 8 }, (_, k) => ({ rows: [k * H / 8, (k + 1) * H / 8], ...rows(k * H / 8, (k + 1) * H / 8) })),
+}
+// per-row mean luminance profile (16 samples)
+out.profile = Array.from({ length: 16 }, (_, k) => { const y = Math.floor((k + 0.5) * H / 16); let s = 0; for (let x = 0; x < W; x++) s += lum(y * W + x); return +(s / W).toFixed(3) })
+window.result = out
+// a tone-mapped picture (simple exposure + Reinhard + sRGB), data row order top-first as stored
+const c = document.createElement('canvas'); c.width = W; c.height = H
+const g = c.getContext('2d'); const img = g.createImageData(W, H)
+const exposure = 0.45
+for (let i = 0; i < W * H; i++) for (let k = 0; k < 3; k++) { let v = data[i * 4 + k] * exposure; v = v / (1 + v); v = Math.pow(v, 1 / 2.2); img.data[i * 4 + k] = Math.min(255, v * 255 * 1.05) }
+for (let i = 0; i < W * H; i++) img.data[i * 4 + 3] = 255
+g.putImageData(img, 0, 0)
+window.pic = c.toDataURL('image/png').split(',')[1]
+window.ready = true
+</script>

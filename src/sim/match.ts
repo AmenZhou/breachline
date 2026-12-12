@@ -113,14 +113,13 @@ export function respawnAll(state: SimState, map: MapData, events: SimEvent[]): v
 }
 
 /**
- * BL-42: the match ends when a team reaches 50 kills (Team Deathmatch) or time runs out; the higher score wins and
+ * BL-42: the match ends only when time runs out (owner decision 2026-12-11: no kill limit); the higher score wins and
  * equal scores are a draw. Sets phase `ended` and emits `match_end`. Called at the end of a tick.
  */
 export function checkMatchEnd(state: SimState, events: SimEvent[]): void {
   if (state.phase !== 'live') return
   const { A, B } = state.score
-  const reached = state.mode === 'tdm' && (A >= MATCH.tdmKills || B >= MATCH.tdmKills)
-  if (!reached && state.timeLeft > 0) return
+  if (state.timeLeft > 0) return
   state.phase = 'ended'
   events.push({ type: 'match_end', tick: state.tick, winner: A > B ? 'A' : B > A ? 'B' : 'draw', scores: { A, B } })
 }

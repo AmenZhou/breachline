@@ -2,13 +2,13 @@
 //
 //   node scripts/world-frame-cost.mjs <folder with src/ and maps/ of commit 34d5848> [repeats]
 //
-// "Today" is the code of 34d5848 (the folder you pass: `git archive 34d5848 src maps | tar -x -C <folder>`), "new" is this checkout with the 15
-// textures and the 4 figure files loaded (as main.ts does). Since round 3 (BL-98 to BL-100, BL-107) the figure and gun code of the two differs: the
+// "Today" is the code of 34d5848 (the folder you pass: `git archive 34d5848 src maps | tar -x -C <folder>`), "new" is this checkout with the 27
+// world files, the sky and the 4 figure files loaded (as main.ts does). Since round 3 (BL-98 to BL-100, BL-107) the figure and gun code of the two differs: the
 // Longshore street view has no soldiers and, on both sides, no first-person gun (taken off the camera), so its ratio is the world only; the
 // 16-soldier scene is the game's scene (gun on, figure bumps on) and measures the textured world and the round-3 soldiers together. Headless
 // Chromium from ai-agent/node_modules with software GL (swiftshader), 1280 x 720, no server (the files are answered by Playwright routing), the
-// median of 12 frames after 3 warm-up frames, `repeats` runs (default 3) of each side. The one ceiling of BL-105 (owner decision D2) that this
-// script can check is the ratio new / today at most 3.0 on the Longshore street view. The combined 16-soldier scene has no ceiling (owner decision
+// median of 12 frames after 3 warm-up frames, `repeats` runs (default 3) of each side. The one ceiling of BL-105 (owner decision D2, amended
+// 2026-12-10) that this script can check is the ratio new / today at most 3.5 on the Longshore street view (a hand check: the noise is about 0.13). The combined 16-soldier scene has no ceiling (owner decision
 // 2026-12-09, picture gate, BL-105 "Frame cost"): it is printed as measured; its figure part is checked by scripts/figure-frame-cost.mjs (BL-107).
 // The laptop play-test is the real check.
 import fs from 'node:fs'
@@ -54,7 +54,7 @@ function serve(url, html) {
 
 // player: feet position, yaw (forward is (-sin yaw, 0, -cos yaw)), pitch; soldiers: 16 of them 5 to 40 m in front of the camera
 const SCENES = {
-  'Longshore street view': { map: 'longshore', pos: [27, 0, 46], yaw: Math.atan2(2, 16), pitch: Math.atan2(0.25, Math.hypot(2, 16)), soldiers: false, ceiling: 3.0 },
+  'Longshore street view': { map: 'longshore', pos: [27, 0, 46], yaw: Math.atan2(2, 16), pitch: Math.atan2(0.25, Math.hypot(2, 16)), soldiers: false, ceiling: 3.5 }, // BL-105 amended 2026-12-10: the owner's ceiling is 3.5 (was 3.0); a hand check, not a gate
   '16 soldiers (Saltworks)': { map: 'saltworks', pos: [56.6, 0, 57.5], yaw: 0, pitch: -0.02, soldiers: true, ceiling: null },
 }
 
@@ -70,8 +70,8 @@ const map = validateMap(await (await fetch('https://${host}/maps/${scene.map}.js
 const state = createState(map, { mode: 'tdm', difficulty: 'regular', seed: 1 })
 state.tick = 200
 state.player.pos = ${JSON.stringify(scene.pos)}
-state.player.yaw = ${scene.yaw}
-state.player.pitch = ${scene.pitch}
+state.player.yaw = state.player.aimYaw = ${scene.yaw} // the camera reads aimYaw and aimPitch (camera.ts), not yaw and pitch
+state.player.pitch = state.player.aimPitch = ${scene.pitch}
 ${scene.soldiers ? `for (let i = 0; i < 16; i++) {
   const dist = 5 + (i * 35) / 15
   const x = ${scene.pos[0]} + ((i % 4) - 1.5) * 2.2

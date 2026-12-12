@@ -24,6 +24,39 @@ export const LOOK = {
   fog: { color: 0xcfeaf8, near: 60, far: 180 },
   /** `radius` is the PCF blur radius (owner direction 2026-12-09; three.js's default is 1). */
   shadow: { mapSize: 2048, near: 20, far: 260, bias: -0.0004, normalBias: 0.04, radius: 2.5, margin: 2 },
+  /**
+   * BL-108: the light, fog and sky of the photographed sky. Drawn when the world set holds the sky file and `WORLD.enabled` is true; every
+   * value above is the fallback (BL-102's look, H6). `hemisphere.sky` and `fog.color` are `skyTone` of the file's upper hemisphere and of
+   * its horizon band (written by hand from `scripts` output of the build, pinned against the file by a test). The sun keeps today's azimuth
+   * (`azimuthFrom` is the old horizontal direction (x, z)) and stands `elevationDeg` above the horizon.
+   */
+  world: {
+    sun: { color: 0xffe2b4, intensity: 2.8, elevationDeg: 40, azimuthFrom: [-30, 40] as [number, number] },
+    hemisphere: { sky: 0xc2d2e7, ground: 0xa8946e, intensity: 1.5 },
+    fog: { color: 0xc7d1e0, near: 45, far: 285 },
+    /** Palette colours that differ under the new light: wood 0xa8794a is 19.78 CIE76 from Ashfall on a sun-facing face under it (BL-102's rule: 20), the nudge is 1.7 of 255. */
+    palette: { wood: 0xa7784b } as Partial<Record<'wood', number>>,
+    /** The colour step of the sky shader (`skyTone` in sky.ts does the same in JS) and the far hills' colour. */
+    skyTone: { exposure: 1.15, saturation: 1.22, tint: [0.9, 1.0, 1.12] as [number, number, number], hills: 0x6f8190 },
+    /** The sky file's own sun (the brightest 3 x 3 block, pixel of a 1024 x 512 picture) and the bands of rows (degrees of elevation) the fog and hemisphere colours are the means of. */
+    skyFile: { width: 1024, height: 512, sunPixel: [609, 119] as [number, number], horizonBand: [0.5, 4] as [number, number], upperBand: [0, 90] as [number, number], clamp: 8 },
+    /** The sky dome is drawn after everything opaque; the backdrop (apron, sea, skyline) just before it. */
+    renderOrder: { backdrop: 50, dome: 100 },
+    /** BL-110: the colour of the two new wall kinds (sRGB hex; brick starts darker and less orange than the prototype's 0xb4614f). */
+    kinds: { brick: 0x6d4b40, plaster: 0xd8c08a },
+    /** BL-111: the colour of the asphalt and the worn apron zones (the earth keeps `palette.ground`). */
+    zones: { asphalt: 0x8c8780, apron: 0xaaa59a },
+    /** BL-117: the glass with the world on. Opacity is `base` head-on, rises by `gain` times the Schlick term, plus up to `dirtMax` of dirt, and never passes `cap`. */
+    glass: { f0: 0.04, base: 0.3, gain: 0.17, dirtMax: 0.08, cap: 0.55 },
+  },
+}
+
+/** The sun of `LOOK.world`, towards the sun, normalised: today's azimuth at 40 degrees. */
+export function worldSunDirection(): THREE.Vector3 {
+  const { azimuthFrom, elevationDeg } = LOOK.world.sun
+  const e = (elevationDeg * Math.PI) / 180
+  const h = Math.hypot(azimuthFrom[0], azimuthFrom[1])
+  return new THREE.Vector3((azimuthFrom[0] / h) * Math.cos(e), Math.sin(e), (azimuthFrom[1] / h) * Math.cos(e))
 }
 
 /** `hash(i) = frac(sin(i * 12.9898 + 4.1) * 43758.5453)`: the per-box colour pick, stable between builds. */
@@ -62,10 +95,10 @@ export function applyRendererLook(renderer: LookTarget): void {
  * frame (camera at the sun looking at the map centre, up (0, 1, 0), origin at the target), rounded up to a whole metre plus 2 m.
  * The 1e-6 keeps a float error from adding a metre.
  */
-export function shadowHalfExtent(map: MapData): number {
+export function shadowHalfExtent(map: MapData, towardsSun: THREE.Vector3 = sunDirection()): number {
   const { min, max } = map.bounds
   const centre = new THREE.Vector3((min[0] + max[0]) / 2, 0, (min[2] + max[2]) / 2)
-  const z = sunDirection() // the camera looks along -z, so +z points at the sun
+  const z = towardsSun.clone().normalize() // the camera looks along -z, so +z points at the sun
   const x = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), z).normalize()
   const y = new THREE.Vector3().crossVectors(z, x)
   let v = 0

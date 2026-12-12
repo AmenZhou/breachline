@@ -200,23 +200,15 @@ describe('Team Deathmatch (BL-42)', () => {
     expect(actorName(w.state, w.state.player.id)).toBe('You')
     for (const b of w.state.bots) expect(actorName(w.state, b.id)).toBe(w.brains.bots[b.id]!.name)
   })
-  it('50th kill ends the match with that team winning', () => {
-    const s = lethalShot({ A: MATCH.tdmKills - 1, B: 20 })
-    expect(s.state.score).toEqual({ A: MATCH.tdmKills, B: 20 })
-    expect(s.state.phase).toBe('ended')
-    expect(s.events.map((e) => e.type)).toEqual(['shot', 'hit', 'kill', 'match_end'])
-    expect(s.events.at(-1)).toMatchObject({ winner: 'A', scores: { A: 50, B: 20 } })
-  })
-  it('the 49th kill does not end the match', () => {
-    const s = lethalShot({ A: MATCH.tdmKills - 2, B: 0 })
+  it('reaching 50 kills, or more, does not end the match', () => {
+    const s = lethalShot({ A: 49, B: 20 })
+    expect(s.state.score).toEqual({ A: 50, B: 20 })
+    expect(s.state.phase).toBe('live')
+    expect(s.events.map((e) => e.type)).toEqual(['shot', 'hit', 'kill'])
+    s.state.score = { A: 10, B: 120 }
+    s.tick(1)
     expect(s.state.phase).toBe('live')
     expect(s.events.some((e) => e.type === 'match_end')).toBe(false)
-  })
-  it('team B reaching 50 wins for B', () => {
-    const s = sim(arena())
-    s.state.score = { A: 10, B: MATCH.tdmKills }
-    s.tick(1)
-    expect(s.events.at(-1)).toMatchObject({ type: 'match_end', winner: 'B' })
   })
   it('at tick 36000 (10:00) the team with more kills wins', () => {
     const s = sim(arena())
@@ -246,16 +238,17 @@ describe('Team Deathmatch (BL-42)', () => {
       expect(s.events.at(-1)).toMatchObject({ type: 'match_end', winner: 'draw', scores: score })
     }
   })
-  it('two kills in one tick that put both teams at 50 go to the higher score', () => {
+  it('at 10:00 the higher score wins even when both teams are past 50', () => {
     const s = sim(arena())
     s.state.score = { A: 51, B: 50 }
+    s.state.timeLeft = 0
     const events: Parameters<typeof checkMatchEnd>[1] = []
     checkMatchEnd(s.state, events)
     expect(events[0]).toMatchObject({ winner: 'A' })
   })
   it('an ended match is not ended twice', () => {
     const s = sim(arena())
-    s.state.score = { A: 50, B: 0 }
+    s.state.timeLeft = 1
     s.tick(1)
     s.tick(5)
     expect(s.events.filter((e) => e.type === 'match_end')).toHaveLength(1)

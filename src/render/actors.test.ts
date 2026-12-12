@@ -6,7 +6,8 @@ import { createBotBrains, spawnBots } from '../sim/bots'
 import { createActor, createState } from '../sim/state'
 import { BODY, DEATH, GUNS, ticks } from '../sim/tuning'
 import { cie76Hex } from '../testing/colour'
-import { actorPose, createActorViews, GUN_MOUNT, NEUTRAL_TOKENS, TEAM_TOKENS } from './actors'
+import { MOTION, stride } from './motion'
+import { actorPose, AIM, createActorViews, GUN_MOUNT, NEUTRAL_TOKENS, TEAM_TOKENS } from './actors'
 import { triangles } from './geo'
 import { type GunClass, GUN_TOKENS, gunClassOf, gunGeometry, silhouette } from './guns'
 import { cap, finish } from './kit'
@@ -15,6 +16,16 @@ import { stubDetail } from '../testing/scenes'
 import type { FigureDetail } from './world'
 
 type Level = 'near' | 'far'
+/** Runs `fn` with MOTION.enabled set (the fallback of H6 for the BL-88 lines that BL-115 amends), and puts it back. */
+const withMotion = (on: boolean, fn: () => void): void => {
+  const was = MOTION.enabled
+  MOTION.enabled = on
+  try {
+    fn()
+  } finally {
+    MOTION.enabled = was
+  }
+}
 const PART_NAMES = ['body', 'armL', 'armR', 'thighL', 'thighR', 'shinL', 'shinR', 'gun']
 const GUN_OF: Record<GunClass, string> = { rifle: 'kestrel', smg: 'hornet', shotgun: 'breaker12', marksman: 'harrier', sniper: 'longwatch', lmg: 'gannet', launcher: 'petrel', pistol: 'p10' }
 /** The class caps of the gun mesh: the upper ends of the near and far rows of the table of BL-99. */
@@ -211,9 +222,9 @@ describe('humanoid figures v3: real soldiers (BL-98, BL-88, BL-31, BL-40)', () =
       views.update(state)
       let meshes = 0
       let draws = 0
-      views.group.traverse((o) => ((o as THREE.Mesh).isMesh ? meshes++ : 0))
-      views.group.traverseVisible((o) => ((o as THREE.Mesh).isMesh ? draws++ : 0))
-      return { meshes, draws, figures: views.group.children.length }
+      views.group.traverse((o) => ((o as THREE.Mesh).isMesh && o.name !== 'blobs' ? meshes++ : 0)) // the blob shadow (BL-115 S7) is counted apart, +1 draw call
+      views.group.traverseVisible((o) => ((o as THREE.Mesh).isMesh && o.name !== 'blobs' ? draws++ : 0))
+      return { meshes, draws, figures: views.group.children.filter((c) => c.userData.actorId !== undefined).length }
     }
     const { state } = setup()
     state.bots.push(createActor(60, 'A', saltworks.spawns[0]!.pos, 0))
@@ -447,7 +458,7 @@ describe('humanoid figures v3: real soldiers (BL-98, BL-88, BL-31, BL-40)', () =
   both('a sprinting figure\'s thighs swing +-0.87 rad, a knee bends up to 1.22 rad, the body leans forward 0.17 rad within 0.02, using the sprint formula above at 64 phases per cycle, no vertex of body, the arms, the thighs or the gun is below y -0.01 and the shins\' boot-token and sole-token vertices are not below y -0.05, body lies within |x| at most 0.30 and |z| at most 0.35, and the arms lie within |x| at most 0.30 and |z| at most 0.57', (level) => {
     const { state, bot, views, root, verts, token, bounds } = setup(level)
     bot.yaw = 0
-    bot.vel = [1.5, 0, 0]
+    bot.vel = [6.5, 0, 0] // the sprint lean is reached at sprint speed (BL-115 S3)
     bot.sprinting = true
     expect(actorPose(bot)).toBe('sprint')
     let maxBend = 0
@@ -518,7 +529,7 @@ describe('humanoid figures v3: real soldiers (BL-98, BL-88, BL-31, BL-40)', () =
     expect(actorPose(bot)).toBe('dead')
   })
 
-  it('the swing phase advances by speed / 1.5 cycles per second in walk and in sprint, and not in idle, crouch or dead', () => {
+  it('the swing phase advances by speed / 1.5 cycles per second in walk and in sprint, and not in idle, crouch or dead', () => withMotion(false, () => {
     const { state, bot, views } = setup()
     const run = (speed: number, mutate: () => void = () => {}) => {
       const start = views.swingPhase(bot.id)
@@ -535,9 +546,9 @@ describe('humanoid figures v3: real soldiers (BL-98, BL-88, BL-31, BL-40)', () =
     expect(run(0.2, () => (bot.sprinting = false))).toBe(0) // idle
     expect(run(4, () => (bot.stance = 'crouch'))).toBe(0)
     expect(run(4, () => ((bot.stance = 'stand'), (bot.alive = false)))).toBe(0)
-  })
+  }))
 
-  it('at a constant speed, 60 calls of `update(state, 1/60)` advance the swing phase by speed / 1.5 cycles: a walk at 4 m/s completes twice as many swing cycles as a walk at 2 m/s; the phase does not advance while the pose is idle, crouch or dead', () => {
+  it('at a constant speed, 60 calls of `update(state, 1/60)` advance the swing phase by speed / 1.5 cycles: a walk at 4 m/s completes twice as many swing cycles as a walk at 2 m/s; the phase does not advance while the pose is idle, crouch or dead', () => withMotion(false, () => {
     const { state, bot, views } = setup()
     const run = (speed: number) => {
       const start = views.swingPhase(bot.id)
@@ -549,7 +560,7 @@ describe('humanoid figures v3: real soldiers (BL-98, BL-88, BL-31, BL-40)', () =
     expect(run(4)).toBeCloseTo(4 / 1.5, 9)
     bot.vel = [0, 0, 0]
     expect(run(0.2)).toBe(0)
-  })
+  }))
 
   both('team colour is on both upper arms, the chest and the back and on nothing else: for each team the vertices of armL and armR that carry the team token form a band at least 0.075 m long between 0.25 and 0.55 of the way from shoulder to elbow; body has team-token vertices forming a chest patch at least 0.18 x 0.12 m on the front (z less than 0, at y 1.26 to 1.40 within 0.03) and a back panel at least 0.21 x 0.135 m on the back (z greater than 0); the back panel\'s outermost z is the largest z of any body vertex in its x and y rectangle (nothing covers it); the team-mark area (the sum of the areas of the team-token triangles that face away from the figure, as "Team colour" defines it: body marks by the normal\'s positive horizontal dot product with the centroid minus (0, centroid.y, 0), arm marks by normals pointing away from the arm axis, cap discs within 30 degrees of the arm axis excluded) is between 0.10 and 0.22 m2; placement: every team-token vertex of `body` lies in the chest-patch box (x -0.14 to 0.14, y 1.23 to 1.43, z -0.22 to -0.13) or in the back-panel box (x -0.14 to 0.14, y 1.22 to 1.43, z 0.12 to 0.27; wide in z because the build puts the panel on the hydration pack or moves the pack, see "Team colour"), every team-token vertex of an arm lies in that arm\'s armband band (0.25 to 0.55 of the way from shoulder pivot to elbow-pad centre, within 0.08 m of that axis; the prototype\'s band radius is 0.06), and the other team\'s token is absent from the whole figure', (level) => {
     const { state, views, part, token, verts, kind, place, root } = setup(level)
@@ -1266,5 +1277,342 @@ describe('figure detail normals, baked occlusion and the figure budget (BL-107, 
     expect(material(far.meshes(far.bot.id)[0]!).userData.uDetail.value).toBe(0)
     const near = setup('near', detail)
     expect(material(near.meshes(near.bot.id)[0]!).userData.uDetail.value).toBe(1)
+  })
+})
+
+// ---- BL-115: soldier aim pose and gait -----------------------------------------------------------------------------------------
+describe('soldier aim pose and gait (BL-115)', () => {
+  const PIVOT = new THREE.Vector3(0, 0.57, 0) // the chest, in the upper group (SHOULDER_Y - HIP)
+  const euler = (g: THREE.Group) => new THREE.Euler().setFromRotationMatrix(g.matrix, 'YXZ')
+  /** The pivot's own offset: the translation of its matrix minus what a pure rotation about the chest gives. */
+  const offset = (g: THREE.Group) => {
+    const t = new THREE.Vector3().setFromMatrixPosition(g.matrix)
+    const rot = new THREE.Vector3().copy(PIVOT).applyMatrix4(new THREE.Matrix4().extractRotation(g.matrix))
+    return t.sub(PIVOT).add(rot)
+  }
+  const frames = (views: ReturnType<typeof setup>['views'], state: ReturnType<typeof setup>['state'], seconds: number, dt = 1 / 60): void => {
+    for (let i = 0; i < Math.round(seconds / dt); i++) views.update(state, dt)
+  }
+  /** A figure at the shoulder pose (it fired just now): the reference for the S4 numbers. */
+  const shoulder = (s: ReturnType<typeof setup>) => {
+    s.state.tick = 100
+    s.bot.lastShotTick = 100
+    frames(s.views, s.state, 0.3)
+    return euler(s.views.weaponPivot(s.bot.id)!)
+  }
+
+  it('the swing phase advances by speed / stride(speed) cycles per second in walk and sprint and not in idle, crouch or dead, stride(4.5) is 2.4 m and stride(6.5) is 3.8 m, stride(5.5) is 3.1 m (within 1e-9), stride(2.2) and stride(2.7) are 2.4 m and stride(7.0) is 3.8 m', () => {
+    expect(stride(4.5)).toBeCloseTo(2.4, 9)
+    expect(stride(6.5)).toBeCloseTo(3.8, 9)
+    expect(stride(5.5)).toBeCloseTo(3.1, 9)
+    expect(stride(2.2)).toBeCloseTo(2.4, 9)
+    expect(stride(2.7)).toBeCloseTo(2.4, 9)
+    expect(stride(7.0)).toBeCloseTo(3.8, 9)
+    const { state, bot, views } = setup()
+    const run = (speed: number, mutate: () => void = () => {}) => {
+      const start = views.swingPhase(bot.id)
+      bot.vel = [speed, 0, 0]
+      mutate()
+      for (let i = 0; i < 60; i++) views.update(state, 1 / 60)
+      return views.swingPhase(bot.id) - start
+    }
+    expect(run(4.5)).toBeCloseTo(4.5 / 2.4, 9)
+    expect(run(2.7)).toBeCloseTo(2.7 / 2.4, 9)
+    expect(run(6.5, () => (bot.sprinting = true))).toBeCloseTo(6.5 / 3.8, 9)
+    expect(run(0.2, () => (bot.sprinting = false))).toBe(0)
+    expect(run(4, () => (bot.stance = 'crouch'))).toBe(0)
+    expect(run(4, () => ((bot.stance = 'stand'), (bot.alive = false)))).toBe(0)
+  })
+
+  it('cadence is between 1.6 and 2.0 cycles/s at every speed from 4.5 to 6.5 m/s', () => {
+    for (let v = 4.5; v <= 6.5 + 1e-9; v += 0.05) {
+      const cadence = v / stride(v)
+      expect(cadence, `${v} m/s`).toBeGreaterThanOrEqual(1.6)
+      expect(cadence, `${v} m/s`).toBeLessThanOrEqual(2.0)
+    }
+  })
+
+  it('walk thigh +-0.61 rad, sprint thigh +-0.87 rad and knee 1.22 rad, sprint lean 0.17 rad within 0.02, crouch pose: unchanged', () => {
+    const { state, bot, views, root } = setup()
+    const rot = (n: string) => root(bot.id).getObjectByName(n)!.rotation.x
+    bot.yaw = 0
+    bot.vel = [4.5, 0, 0]
+    let top = 0
+    for (let i = 0; i < 120; i++) {
+      views.update(state, 1 / 60)
+      top = Math.max(top, Math.abs(rot('hipL')))
+    }
+    expect(top).toBeCloseTo(0.61, 2)
+    bot.vel = [6.5, 0, 0]
+    bot.sprinting = true
+    let knee = 0
+    top = 0
+    for (let i = 0; i < 120; i++) {
+      views.update(state, 1 / 60)
+      top = Math.max(top, Math.abs(rot('hipL')))
+      knee = Math.max(knee, -rot('kneeL'), -rot('kneeR'))
+    }
+    expect(top).toBeCloseTo(0.87, 2)
+    expect(knee).toBeCloseTo(1.22, 2)
+    expect(Math.abs(-rot('upper') - 0.17)).toBeLessThanOrEqual(0.02)
+    bot.sprinting = false
+    bot.vel = [0, 0, 0]
+    bot.stance = 'crouch'
+    views.update(state, 1 / 60)
+    expect(rot('hipL')).toBeCloseTo((62 * Math.PI) / 180, 9) // the crouch pose
+    expect(rot('kneeL')).toBeCloseTo(-(120 * Math.PI) / 180, 9)
+  })
+
+  it("a figure aiming at a target 8 m above its feet and 10 m away horizontally tilts its weapon pivot up by the target's pitch, atan(8 / 10) = 38.7 degrees **(computed)**, within 2 degrees, and the gloves stay on the gun (the 3 parts move together)", () => {
+    const s = setup()
+    const { state, bot, views, root } = s
+    state.tick = 100
+    bot.lastShotTick = 100 // firing: the pivot is at the shoulder pose
+    bot.aimPitch = 0
+    frames(views, state, 0.3)
+    const gun = root(bot.id).getObjectByName('gun')!
+    const arm = root(bot.id).getObjectByName('armR')!
+    const rel = (): THREE.Vector3 => {
+      root(bot.id).updateMatrixWorld(true)
+      return new THREE.Vector3().setFromMatrixPosition(gun.matrixWorld).sub(new THREE.Vector3().setFromMatrixPosition(arm.matrixWorld)).applyMatrix4(new THREE.Matrix4().extractRotation(views.weaponPivot(bot.id)!.matrixWorld).invert())
+    }
+    const before = rel()
+    const level = euler(views.weaponPivot(bot.id)!).x
+    bot.aimPitch = Math.atan2(8, 10)
+    frames(views, state, 0.3)
+    const up = ((euler(views.weaponPivot(bot.id)!).x - level) * 180) / Math.PI
+    expect(Math.abs(up - 38.66)).toBeLessThanOrEqual(2)
+    for (const name of ['shoulderL', 'shoulderR', 'gun']) expect(root(bot.id).getObjectByName(name)!.parent, name).toBe(views.weaponPivot(bot.id))
+    expect(rel().distanceTo(before)).toBeLessThan(1e-6) // the gun and the glove keep their relative place in the pivot's frame
+  })
+
+  it("a figure moving sideways at 4 m/s has its legs turned toward the move direction (within 10 degrees of the velocity angle), and moving backwards reverses the swing sign", () => {
+    const { state, bot, views, root } = setup()
+    bot.yaw = 0
+    bot.vel = [4, 0, 0] // to the right of a figure that faces -z: velocity angle -90 degrees
+    views.update(state, 1 / 60)
+    const turned = (root(bot.id).getObjectByName('hipL')!.rotation.y * 180) / Math.PI
+    expect(Math.abs(turned - -90)).toBeLessThanOrEqual(10)
+    bot.vel = [-4, 0, 0]
+    views.update(state, 1 / 60)
+    expect(Math.abs((root(bot.id).getObjectByName('hipL')!.rotation.y * 180) / Math.PI - 90)).toBeLessThanOrEqual(10)
+    // forward and backward: same phase, opposite swing
+    const swingAt = (vz: number) => {
+      const s2 = setup()
+      s2.bot.yaw = 0
+      s2.bot.vel = [0, 0, vz]
+      for (let i = 0; i < 10; i++) s2.views.update(s2.state, 1 / 60)
+      return { x: s2.root(s2.bot.id).getObjectByName('hipL')!.rotation.x, yaw: s2.root(s2.bot.id).getObjectByName('hipL')!.rotation.y, phase: s2.views.swingPhase(s2.bot.id) }
+    }
+    const fwd = swingAt(-4)
+    const back = swingAt(4)
+    expect(fwd.phase).toBeCloseTo(back.phase, 9)
+    expect(Math.abs(fwd.x)).toBeGreaterThan(0.1)
+    expect(back.x).toBeCloseTo(-fwd.x, 9)
+    expect(Math.abs(back.yaw)).toBeLessThan(1e-9) // backing up: the legs stay under the body, the swing is reversed
+  })
+
+  it("a hit on a bot moves its upper body by 0.1 rad away from the hit for 0.1 s and back; a figure killed by a frontal hit (under 90 degrees between its facing and the direction to the shooter) falls backwards, by a back hit (90 degrees or more) forwards, one killed by a Petrel blast falls away from the blast centre (horizontally), lies flat after 0.35 s and is removed at 2.0 s with every part present and no part named blood, gore or limb-off", () => {
+    // the flinch
+    {
+      const { state, bot, views, root } = setup()
+      bot.yaw = 0
+      bot.pos = [10, 0, 10]
+      const shooter = state.bots[1]!
+      shooter.pos = [10, 0, 0] // in front (the figure faces -z)
+      views.update(state, 1 / 60)
+      const base = root(bot.id).getObjectByName('upper')!.rotation.x
+      views.update(state, 1 / 60, [{ type: 'hit', tick: 1, actorId: shooter.id, targetId: bot.id, zone: 'body', damage: 20, pos: [10, 1, 10], weapon: 'kestrel' }])
+      const jolt = root(bot.id).getObjectByName('upper')!.rotation.x - base
+      expect(jolt).toBeCloseTo(0.1, 2) // away from the hit: back for a frontal one
+      frames(views, state, 0.2)
+      expect(Math.abs(root(bot.id).getObjectByName('upper')!.rotation.x - base)).toBeLessThan(0.02) // and back
+      shooter.pos = [10, 0, 20] // behind
+      views.update(state, 1 / 60, [{ type: 'hit', tick: 2, actorId: shooter.id, targetId: bot.id, zone: 'body', damage: 20, pos: [10, 1, 10], weapon: 'kestrel' }])
+      expect(root(bot.id).getObjectByName('upper')!.rotation.x - base).toBeCloseTo(-0.1, 2)
+    }
+    // the fall: where the highest point of the body lands, relative to the feet
+    const landing = (shooterAt: [number, number, number], kill: Partial<import('../sim/state').SimEvent> = {}, blast?: [number, number, number]) => {
+      const s = setup()
+      const { state, bot, views, verts } = s
+      bot.yaw = 0
+      bot.pos = [10, 0, 10]
+      s.state.bots[1]!.pos = shooterAt
+      views.update(state)
+      const body = verts(bot.id, ['body'])
+      const top = body.reduce((a, b) => (b.y > a.y ? b : a))
+      bot.alive = false
+      bot.deathTick = state.tick
+      const events = [{ type: 'kill', tick: state.tick, actorId: s.state.bots[1]!.id, targetId: bot.id, weapon: 'kestrel', ...kill } as import('../sim/state').SimEvent]
+      if (blast) events.push({ type: 'explosion', tick: state.tick, actorId: s.state.bots[1]!.id, pos: blast, weapon: 'petrel' })
+      views.update(state, 0, events)
+      state.tick += ticks(DEATH.fall)
+      views.update(state, 0, [])
+      const after = verts(bot.id, ['body'])
+      const flat = verts(bot.id, PART_NAMES.filter((n) => n !== 'gun'))
+      const headIdx = body.indexOf(top)
+      return { head: after[headIdx]!, maxY: bounds(flat).max.y }
+    }
+    const bounds = (vs: THREE.Vector3[]) => new THREE.Box3().setFromPoints(vs)
+    const front = landing([10, 0, 0]) // the shooter is in front (-z): the figure falls backwards, +z
+    expect(front.head.z).toBeGreaterThan(0.5)
+    expect(Math.abs(front.head.x)).toBeLessThan(0.1)
+    expect(front.maxY).toBeLessThan(0.45)
+    const behind = landing([10, 0, 20]) // the shooter is behind: forwards, -z
+    expect(behind.head.z).toBeLessThan(-0.5)
+    const side = landing([0, 0, 10]) // the shooter is to the left in the world (-x): away from it, +x
+    expect(side.head.x).toBeGreaterThan(0.5)
+    const blast = landing([10, 0, 0], { weapon: 'petrel' }, [14, 0, 10]) // a blast at +x: away from it, -x
+    expect(blast.head.x).toBeLessThan(-0.5)
+    // the fade and removal are the old ones (the dead-figure test above): nothing here named blood
+    const { state, bot, views, meshes } = setup()
+    bot.alive = false
+    bot.deathTick = state.tick
+    state.tick += ticks(DEATH.body)
+    views.update(state, 0, [])
+    expect(views.group.children.find((c) => c.userData.actorId === bot.id)!.visible).toBe(false)
+    expect(meshes(bot.id).some((m) => /blood|gore|limb-off/i.test(m.name))).toBe(false)
+  })
+
+  it("a killed figure keeps its facing in the frame of the kill and a back hit lands it chest down, a frontal hit face up (code review 1 B4, BL-115 S6)", () => {
+    const run = (shooterAt: [number, number, number]) => {
+      const { state, bot, views, root } = setup()
+      bot.yaw = 0
+      bot.pos = [10, 0, 10]
+      state.bots[1]!.pos = shooterAt
+      views.update(state)
+      const tilt = root(bot.id).children[0]!
+      const facing = () => {
+        root(bot.id).updateMatrixWorld(true)
+        return new THREE.Vector3(0, 0, -1).transformDirection(tilt.matrixWorld)
+      }
+      const before = facing()
+      bot.alive = false
+      bot.deathTick = state.tick
+      views.update(state, 0, [{ type: 'kill', tick: state.tick, actorId: state.bots[1]!.id, targetId: bot.id, weapon: 'kestrel' } as import('../sim/state').SimEvent])
+      const first = facing()
+      state.tick += ticks(DEATH.fall)
+      views.update(state, 0, [])
+      return { before, first, last: facing() }
+    }
+    const back = run([10, 0, 20]) // the shooter is behind the figure
+    expect(back.first.distanceTo(back.before)).toBeLessThan(1e-6) // no turn in the kill frame
+    expect(back.last.y).toBeLessThan(-0.9) // chest down
+    const front = run([10, 0, 0])
+    expect(front.first.distanceTo(front.before)).toBeLessThan(1e-6)
+    expect(front.last.y).toBeGreaterThan(0.9) // face up
+  })
+
+  it('a figure kicks its weapon pivot back by AIM.kick.back right after its shot and the kick has died away 2 s later (verify round 3, BL-115 S1)', () => {
+    const kick = AIM.kick as { back: number }
+    const was = kick.back
+    const z = (back: number, ageTicks: number): number => {
+      kick.back = back
+      const s = setup()
+      s.bot.aimPitch = 0
+      s.state.tick = 100 + ageTicks
+      s.bot.lastShotTick = 100
+      frames(s.views, s.state, 0.5)
+      return s.views.weaponPivot(s.bot.id)!.matrix.elements[14]!
+    }
+    try {
+      expect(was).toBeGreaterThan(0)
+      expect(z(was, 0) - z(0, 0), 'at the shot').toBeCloseTo(was, 9)
+      expect(Math.abs(z(was, 120) - z(0, 120)), '2 s later').toBeLessThan(0.1 * was)
+    } finally {
+      kick.back = was
+    }
+  })
+
+  it("low-ready and shoulder: a figure that fired at tick t has its weapon pivot at the shoulder pose from t until t + 1.0 s, then eases to low-ready (pitched down 0.35 rad within 0.02) within 0.15 s, and a shot brings it back to the shoulder pose within 0.15 s", () => {
+    const s = setup()
+    const { state, bot, views } = s
+    bot.aimPitch = 0
+    const pitch = () => euler(views.weaponPivot(bot.id)!).x
+    state.tick = 100
+    bot.lastShotTick = 100
+    frames(views, state, 0.2)
+    expect(Math.abs(pitch())).toBeLessThan(1e-6) // the shoulder pose
+    state.tick = 100 + 59 // 0.98 s after the shot
+    frames(views, state, 0.1)
+    expect(Math.abs(pitch())).toBeLessThan(1e-6)
+    state.tick = 100 + 62 // 1.03 s: low-ready begins
+    views.update(state, 1 / 60)
+    expect(pitch()).toBeLessThan(0)
+    for (let i = 0; i < 10; i++) views.update(state, 1 / 60) // 0.15 s later
+    expect(Math.abs(pitch() + 0.35)).toBeLessThanOrEqual(0.02)
+    state.tick = 300
+    bot.lastShotTick = 300 // a shot
+    for (let i = 0; i < 9; i++) views.update(state, 1 / 60)
+    expect(Math.abs(pitch())).toBeLessThanOrEqual(0.02)
+  })
+
+  it('gait extras: the bounce peaks 0.5 cm at 4.5 m/s and 1.0 cm at 6.5 m/s (within 0.2 cm) and is 0 when idle; the lean is 0 at 4.5 m/s, 0.085 rad at 5.5 m/s and 0.17 rad at 6.5 m/s (within 0.02)', () => {
+    const at = (speed: number) => {
+      const { state, bot, views, root } = setup()
+      bot.yaw = 0
+      bot.vel = [speed, 0, 0]
+      bot.sprinting = speed > 4.6
+      let peak = 0
+      for (let i = 0; i < 150; i++) {
+        views.update(state, 1 / 60)
+        peak = Math.max(peak, root(bot.id).getObjectByName('rig')!.position.y)
+      }
+      return { peak, lean: -root(bot.id).getObjectByName('upper')!.rotation.x }
+    }
+    expect(Math.abs(at(4.5).peak - 0.005)).toBeLessThanOrEqual(0.002)
+    expect(Math.abs(at(6.5).peak - 0.01)).toBeLessThanOrEqual(0.002)
+    expect(at(0).peak).toBe(0)
+    expect(Math.abs(at(4.5).lean)).toBeLessThanOrEqual(0.02)
+    expect(Math.abs(at(5.5).lean - 0.085)).toBeLessThanOrEqual(0.02)
+    expect(Math.abs(at(6.5).lean - 0.17)).toBeLessThanOrEqual(0.02)
+  })
+
+  it("reload and sprint poses: a reloading figure's pivot is 0.10 m lower and pitched down 0.5 rad (within 0.02), a sprinting figure's pivot is yawed 0.6 rad and pitched down 0.5 rad (within 0.02), each measured from the shoulder pose and reached within 0.15 s of the change", () => {
+    const ref = (() => {
+      const s = setup()
+      s.bot.aimPitch = 0
+      const e = shoulder(s)
+      return { pitch: e.x, yaw: e.y, y: offset(s.views.weaponPivot(s.bot.id)!).y }
+    })()
+    const r = setup()
+    r.bot.aimPitch = 0
+    r.state.tick = 100
+    r.bot.lastShotTick = 100
+    frames(r.views, r.state, 0.3)
+    r.bot.reloading = true
+    for (let i = 0; i < 10; i++) r.views.update(r.state, 1 / 60) // 0.15 s later
+    const re = euler(r.views.weaponPivot(r.bot.id)!)
+    expect(Math.abs(re.x - ref.pitch + 0.5)).toBeLessThanOrEqual(0.02)
+    expect(Math.abs(offset(r.views.weaponPivot(r.bot.id)!).y - ref.y + 0.1)).toBeLessThanOrEqual(0.02)
+    const sp = setup()
+    sp.bot.aimPitch = 0
+    sp.bot.yaw = 0
+    sp.bot.vel = [6.5, 0, 0]
+    sp.state.tick = 100
+    sp.bot.lastShotTick = 100
+    frames(sp.views, sp.state, 0.3)
+    sp.bot.sprinting = true
+    for (let i = 0; i < 10; i++) sp.views.update(sp.state, 1 / 60)
+    const se = euler(sp.views.weaponPivot(sp.bot.id)!)
+    expect(Math.abs(se.x - ref.pitch + 0.5)).toBeLessThanOrEqual(0.02)
+    expect(Math.abs(se.y - ref.yaw - 0.6)).toBeLessThanOrEqual(0.02)
+    // reload wins over sprint (the precedence), and sprint over low-ready
+    sp.bot.reloading = true
+    for (let i = 0; i < 10; i++) sp.views.update(sp.state, 1 / 60)
+    expect(Math.abs(euler(sp.views.weaponPivot(sp.bot.id)!).y)).toBeLessThanOrEqual(0.02)
+  })
+
+  it("the figure still has 8 meshes and fits its box as BL-98 says (legs may leave it by the stride)", () => {
+    const { state, bot, views, meshes, verts, bounds } = setup()
+    bot.yaw = 0
+    bot.vel = [6.5, 0, 0]
+    bot.sprinting = true
+    for (let i = 0; i < 40; i++) views.update(state, 1 / 60)
+    expect(meshes(bot.id)).toHaveLength(8)
+    const b = bounds(verts(bot.id, ['body']))
+    expect(b.max.y).toBeLessThanOrEqual(1.8 + 1e-3)
+    expect(Math.max(abs(b.min.x), abs(b.max.x))).toBeLessThanOrEqual(0.3 + 1e-3)
+    expect(b.max.z).toBeLessThanOrEqual(0.35 + 0.2) // the carrier leans forward at sprint speed
   })
 })

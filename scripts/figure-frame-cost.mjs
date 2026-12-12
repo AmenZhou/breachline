@@ -75,7 +75,7 @@ const bots = (list) => { state.bots = list.map(([team, pos, yaw, weapon], i) => 
 const mixed = () => Array.from({ length: 16 }, (_, k) => [k % 2 ? 'A' : 'B', [[54.9, 58.3, 56.6][k % 3], 0, 57.5 - (5 + (35 * k) / 15)], Math.PI + 0.2 * Math.sin(k), WP[(k * 3) % 8]])
 const near = () => Array.from({ length: 16 }, (_, k) => [k % 2 ? 'A' : 'B', [50 + (k % 8) * 1.7, 0, 57.5 - (k < 8 ? 5 : 9)], Math.PI, 'kestrel'])
 const far = () => Array.from({ length: 16 }, (_, k) => [k % 2 ? 'A' : 'B', [[54.9, 58.3, 56.6][k % 3], 0, 40 - (k * 22) / 15], Math.PI + 0.2 * Math.sin(k), 'kestrel'])
-const view = (pos, yaw, pitch, fov) => { state.player.pos = pos; state.player.yaw = yaw; state.player.pitch = pitch; settings.fov = fov; r.resize() }
+const view = (pos, yaw, pitch, fov) => { state.player.pos = pos; state.player.yaw = state.player.aimYaw = yaw; state.player.pitch = state.player.aimPitch = pitch; /* the camera reads aimYaw and aimPitch */ settings.fov = fov; r.resize() }
 const camera = r.scene.children.find((o) => o.isCamera)
 const gunGroup = camera.children.find((o) => o.children.some((c) => c.name === 'gun'))
 const SCENES = {

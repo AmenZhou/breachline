@@ -3,7 +3,7 @@
 A fast military first-person shooter that runs in a browser tab: you and your squad of bots against a bot team, on two
 original maps. Built with TypeScript, [three.js](https://threejs.org/) and Vite. Original world, names, maps and look.
 
-- **Modes:** Team Deathmatch (first team to 50 kills, or ahead at 10:00) and Control (three capture points).
+- **Modes:** Team Deathmatch (10:00, most kills wins) and Control (three capture points).
 - **Maps:** Longshore (default; a 120 x 90 m port with two- and three-floor buildings, 8 v 8) and Saltworks (6 v 6).
 - **Guns:** eight classes (assault rifle, SMG, shotgun, marksman rifle, sniper, LMG, launcher, pistol), each with its own
   model in first person and on the soldiers.
@@ -67,6 +67,8 @@ node ai-agent/report.js --out report.md ai-agent/logs/*.jsonl
 
 Add `--headed` to watch the robot play in a visible browser window.
 
+The Start path (click Start, phase live, gun sound, no reload) has its own browser check: with the dev server up, `BREACHLINE_URL=http://localhost:5180 npm --prefix ai-agent run smoke`.
+
 ## Project layout
 
 | Path | What it holds |
@@ -74,6 +76,7 @@ Add `--headed` to watch the robot play in a visible browser window.
 | `src/sim/` | The game rules: movement, guns, damage, bots, modes (pure TypeScript, no DOM) |
 | `src/render/` | three.js scene: world, textures, soldiers, guns, effects |
 | `src/ui/` | HUD, menus and overlays |
+| `src/audio.ts`, `public/audio/` | Sound: Web Audio, recordings and synthesis (the 9 recordings are in; the 45 Kenney clips are still to be added) |
 | `src/map/`, `maps/` | Map loading and the two maps (`scripts/build-longshore.mjs` generates Longshore) |
 | `public/textures/` | CC0 texture files with their `CREDITS.md` |
 | `specs/` | Requirements (`requirements.md`, ids BL-n), contracts and their status table |
@@ -83,4 +86,7 @@ Add `--headed` to watch the robot play in a visible browser window.
 ## Credits
 
 The textures are CC0 (public domain) from [Poly Haven](https://polyhaven.com/); each file, its author and its page are
-listed in `public/textures/world/CREDITS.md` and `public/textures/figures/CREDITS.md`.
+listed in `public/textures/world/CREDITS.md` and `public/textures/figures/CREDITS.md`. The sound recordings are CC0 too (BigSoundBank, Kenney), listed in
+`public/audio/CREDITS.md`.
+
+There is no `CHANGELOG.md`: the history table in [specs/README.md](./specs/README.md) is the changelog.

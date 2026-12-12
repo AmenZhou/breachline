@@ -1,10 +1,11 @@
 // @vitest-environment happy-dom
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { saltworks } from '../map/saltworks'
 import { crosshairGap } from '../sim/selectors'
 import { createActor, createState, equip, type SimEvent, type SimState } from '../sim/state'
 import { FEEDBACK } from '../sim/tuning'
 import { sim } from '../testing/helpers'
+import { FX } from '../render/fx'
 import { arcAngle, createHud, type Hud } from './hud'
 
 let state: SimState
@@ -21,6 +22,18 @@ beforeEach(() => {
 })
 
 const hit = (over: Partial<SimEvent> = {}): SimEvent => ({ type: 'hit', tick: 1, actorId: ME, targetId: 2, pos: [0, 1, 0], weapon: 'kestrel', zone: 'body', damage: 30, ...over })
+
+describe('sound status (BL-112)', () => {
+  it('the HUD shows the sound status word and follows a change', () => {
+    expect(q('sound-status').textContent).toBe('Sound starting')
+    for (const s of ['on', 'blocked', 'muted', 'starting']) {
+      hud.setSound(s)
+      expect(q('sound-status').textContent).toBe(`Sound ${s}`)
+    }
+    hud.update(state, [], 16)
+    expect(q('sound-status').textContent).toBe('Sound starting') // an update leaves it alone
+  })
+})
 
 describe('crosshair and ammo (BL-29)', () => {
   it('crosshair gap grows with the spread value', () => {
@@ -84,7 +97,13 @@ describe('hitmarker and kill marker (BL-25)', () => {
   })
 })
 
-describe('muzzle flash (BL-27)', () => {
+describe('muzzle flash (BL-27), the CSS flash with FX.enabled false (H6)', () => {
+  beforeEach(() => {
+    FX.enabled = false
+    document.body.innerHTML = ''
+    hud = createHud(document, saltworks)
+  })
+  afterEach(() => void (FX.enabled = true))
   const shot = (suppressed: boolean, actorId = ME): SimEvent => ({ type: 'shot', tick: 1, actorId, pos: [0, 1, 0], weapon: 'kestrel', suppressed })
   it('a shot event with suppressed true shows no muzzle flash; with suppressed false it does', () => {
     hud.update(state, [shot(true)], 1)
@@ -713,5 +732,63 @@ describe('map box and radar (BL-95, BL-96)', () => {
     document.body.innerHTML = ''
     createHud(document, saltworks).update(state, [], 16)
     expect(q('mapbox').style.display).toBe('none')
+  })
+})
+
+describe('damage vignette and corner darkening (BL-116 C7)', () => {
+  const alpha = (): number => Number(q('damage-vignette').dataset.alpha)
+  it('the static corner darkening is a CSS radial-gradient on #app whose darkest alpha is 0.08 to 0.12, with no CSS filter on the canvas or on #app', () => {
+    const style = document.querySelector('style[data-test="corner-darkening"]')!
+    expect(style).toBeTruthy()
+    const css = style.textContent!
+    expect(css).toMatch(/^#app::after\{/)
+    expect(css).toContain('radial-gradient')
+    const alphas = [...css.matchAll(/rgba\(0,0,0,([\d.]+)\)/g)].map((m) => Number(m[1]))
+    expect(Math.max(...alphas)).toBeGreaterThanOrEqual(0.08)
+    expect(Math.max(...alphas)).toBeLessThanOrEqual(0.12)
+    expect(css).not.toMatch(/filter/i)
+    const app = document.createElement('div')
+    app.id = 'app'
+    const canvas = document.createElement('canvas')
+    app.appendChild(canvas)
+    document.body.appendChild(app)
+    expect(app.style.filter).toBe('')
+    expect(canvas.style.filter).toBe('')
+    for (const c of document.querySelectorAll('canvas')) expect((c as HTMLElement).style.filter).toBe('')
+    expect(q('hud').style.cssText).not.toMatch(/filter/i)
+  })
+
+  it('a hit on the player shows the red vignette and under 35 hp it stays faint; the canvas has no CSS filter', () => {
+    hud.update(state, [], 16)
+    expect(alpha()).toBe(0)
+    hud.update(state, [hit({ actorId: 2, targetId: ME, zone: 'body' })], 16)
+    expect(alpha()).toBeGreaterThan(0.4) // a hit lights the edge up
+    expect(q('damage-vignette').style.background).toContain('radial-gradient')
+    expect(q('damage-vignette').style.background).toContain('224,32,32')
+    for (let i = 0; i < 40; i++) hud.update(state, [], 16)
+    expect(alpha()).toBe(0) // and it goes out again at full health
+    // 35 hp is not low; 34 is
+    state.player.hp = 35
+    for (let i = 0; i < 70; i++) hud.update(state, [], 16)
+    expect(alpha()).toBe(0)
+    state.player.hp = 34
+    const samples: number[] = []
+    for (let i = 0; i < 400; i++) {
+      hud.update(state, [], 10)
+      samples.push(alpha())
+    }
+    expect(Math.min(...samples)).toBeGreaterThanOrEqual(0.15 - 1e-9)
+    expect(Math.max(...samples)).toBeLessThanOrEqual(0.25 + 1e-9)
+    const mean = samples.reduce((a, b) => a + b, 0) / samples.length
+    expect(Math.abs(mean - 0.2)).toBeLessThan(0.02)
+    // period 1.0 s: the upward crossings of 0.2 are 100 steps of 10 ms apart
+    const ups = samples.flatMap((v, i) => (i > 0 && samples[i - 1]! < 0.2 && v >= 0.2 ? [i] : []))
+    expect(ups.length).toBeGreaterThanOrEqual(3)
+    expect(Math.abs((ups[2]! - ups[1]!) * 0.01 - 1.0)).toBeLessThanOrEqual(0.05)
+    state.player.hp = 35 // one running at 35 stops
+    hud.update(state, [], 10)
+    expect(alpha()).toBe(0)
+    expect(document.querySelectorAll('canvas').length).toBeGreaterThan(0)
+    for (const c of document.querySelectorAll('canvas')) expect((c as HTMLElement).style.filter).toBe('')
   })
 })

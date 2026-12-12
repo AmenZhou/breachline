@@ -155,7 +155,7 @@ describe('tuning.ts pins DESIGN.md numbers', () => {
     }
   })
   it('section 4: match', () => {
-    expect(MATCH).toEqual({ duration: 600, tdmKills: 50, controlScore: 200, respawn: 3, captureRadius: 4, captureTime: 5, maxTeamSize: 8, spawnSafeRange: 15, assistDamage: 20, assistWindow: 5, spawnProtect: 3 })
+    expect(MATCH).toEqual({ duration: 600, controlScore: 200, respawn: 3, captureRadius: 4, captureTime: 5, maxTeamSize: 8, spawnSafeRange: 15, assistDamage: 20, assistWindow: 5, spawnProtect: 3 })
     expect(KILL_FEED).toEqual({ lines: 5, life: 5 })
   })
   it('BOT.upstairsHold is 20 s', () => {

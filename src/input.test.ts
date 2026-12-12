@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { attachScoreboardKey, InputState, KEY_BUTTONS, MOUSE_BUTTONS } from './input'
+import { describe, expect, it, vi } from 'vitest'
+import { attachScoreboardKey, InputState, lockPointer, onGesture, KEY_BUTTONS, MOUSE_BUTTONS } from './input'
 import { saltworks } from './map/saltworks'
 import { BUTTONS, buttonMask, createState, type ButtonName } from './sim/state'
 import { step } from './sim/step'
@@ -156,5 +156,43 @@ describe('Tab scoreboard key (BL-11, BL-47)', () => {
     const i = new InputState()
     i.setKey('Tab', true)
     expect(i.sample(1).buttons).toBe(0)
+  })
+})
+
+describe('pointer lock request (BL-112 Start regression)', () => {
+  it('a requestPointerLock that rejects, throws or returns undefined is at most one console.warn and never an unhandled rejection', async () => {
+    const unhandled = vi.fn()
+    process.on('unhandledRejection', unhandled)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    lockPointer({ requestPointerLock: () => Promise.reject(new Error('The root document of this element is not valid for pointer lock.')) })
+    lockPointer({ requestPointerLock: () => { throw new Error('sync') } })
+    lockPointer({ requestPointerLock: () => undefined })
+    await new Promise((r) => setTimeout(r, 0))
+    expect(warn).toHaveBeenCalledTimes(2)
+    expect(unhandled).not.toHaveBeenCalled()
+    process.off('unhandledRejection', unhandled)
+    warn.mockRestore()
+  })
+})
+
+describe('click and key press resume (BL-112 sound)', () => {
+  it('onGesture calls back on pointerdown and keydown, swallows a throw and a rejection, and the remover stops it', async () => {
+    const t = new EventTarget() as unknown as Window
+    const unhandled = vi.fn()
+    process.on('unhandledRejection', unhandled)
+    let n = 0
+    const off = onGesture(t, () => {
+      n++
+      if (n === 2) throw new Error('sync')
+      return n === 3 ? Promise.reject(new Error('async')) : undefined
+    })
+    for (const type of ['pointerdown', 'keydown', 'pointerdown']) t.dispatchEvent(new Event(type))
+    await new Promise((r) => setTimeout(r, 0))
+    expect(n).toBe(3)
+    expect(unhandled).not.toHaveBeenCalled()
+    off()
+    t.dispatchEvent(new Event('keydown'))
+    expect(n).toBe(3)
+    process.off('unhandledRejection', unhandled)
   })
 })

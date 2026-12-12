@@ -18,6 +18,16 @@ describe('sim/ is pure (BL-3, BL-R1 to BL-R3)', () => {
       expect(src, rel(f)).not.toMatch(/\b(document|window)\b/)
     }
   })
+  it('no file under src/sim imports from src/render, src/ui or src/audio.ts (H1, code review 2 F3)', () => {
+    const own = path.join(root, 'src')
+    for (const f of simFiles) {
+      for (const { spec } of imports(code(f))) {
+        if (!spec.startsWith('.')) continue
+        const target = path.relative(own, path.resolve(path.dirname(f), spec))
+        expect(/^(render|ui)(\/|$)|^audio(\.ts)?$/.test(target), `${rel(f)} imports ${spec}`).toBe(false)
+      }
+    }
+  })
   it('no file under src/sim references KeyboardEvent, MouseEvent, document or navigator', () => {
     for (const f of simFiles) expect(code(f), rel(f)).not.toMatch(/\b(KeyboardEvent|MouseEvent|document|navigator)\b/)
   })
@@ -41,7 +51,7 @@ describe('loop.ts has no DOM (BL-1)', () => {
 })
 
 describe('what render, ui and audio may import from sim (BL-R4, C2)', () => {
-  const allowedValueModules = new Set(['tuning', 'selectors', 'progression'])
+  const allowedValueModules = new Set(['tuning', 'selectors', 'progression', 'raycast']) // raycast: the pure read-only ray test (sound occlusion, BL-112; the gun's wall lowering, BL-114)
   const consumers = [...filesUnder('src/render', /\.ts$/), ...filesUnder('src/ui', /\.ts$/), ...filesUnder('src', /audio\.ts$/)].filter((f) => !isTest(f))
   it('they exist to check', () => {
     expect(consumers.length).toBeGreaterThan(0)

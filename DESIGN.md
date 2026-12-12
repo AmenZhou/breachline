@@ -53,10 +53,10 @@ Version 1 is **single-player against bots**. It runs in a browser tab with no in
 ```
 Main menu → pick a loadout → spawn → fight → die or get kills
    ↑                                        ↓
-   └── XP and unlocks ← end of match ← respawn after 3 s (until 50 kills or 10:00)
+   └── XP and unlocks ← end of match ← respawn after 3 s (until 10:00)
 ```
 
-- **Mode 1, Team Deathmatch:** the player plus 5 bots against 6 bots. The first team to 50 kills wins, or the team ahead when 10:00 runs out. A tie at 10:00 is a draw.
+- **Mode 1, Team Deathmatch:** the player plus 5 bots against 6 bots. The match always runs the full 10:00 (owner decision 2026-12-11; it used to end at 50 kills). The team ahead at 10:00 wins; a tie is a draw.
 - **Mode 2, Control:** three capture points (A, B and C). A point is captured by standing within 4 m of it for 5 s with no enemy inside 4 m. Each held point scores 1 point/s for its holder, and a contested point does not change hands. The first team to 200 wins.
 
 ---
@@ -243,7 +243,7 @@ A Vitest determinism test enforces this.
 | M0 | Grey-box walk | You can walk, sprint, slide and jump around Saltworks built from JSON, with collision working |
 | M1 | Shoot | AR + pistol, ADS, recoil, hitmarkers; the sim tests pass |
 | M2 | Bots | 11 bots roam, fight, take cover and respawn; 60 fps |
-| M3 | Match | Team Deathmatch to 50 kills or 10:00, scoreboard, end screen; the AI agent plays a full match |
+| M3 | Match | Team Deathmatch over 10:00, scoreboard, end screen; the AI agent plays a full match |
 | M4 | Depth | All 5 guns, grenade, attachments, streaks, XP and unlocks |
 | M5 | Polish | CC0 models, sound, menus, settings, Control mode |
 | MP1–MP5 | Multiplayer | See [MULTIPLAYER.md §8](./MULTIPLAYER.md#8-milestones-after-v1-m5) |

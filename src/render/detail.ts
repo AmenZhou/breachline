@@ -4,7 +4,8 @@
 // the spec (frames one box per wall face, door bars from the floor, plinth dropped at a stair run, the indoor floor) are noted where they apply.
 import * as THREE from 'three'
 import type { Building, MapBox, MapData } from '../map/map'
-import { LOOK } from './look'
+import { perimeterBoxes } from './backdrop'
+import { hash, LOOK } from './look'
 import { WORLD } from './world'
 
 type V3 = [number, number, number]
@@ -316,4 +317,343 @@ export function buildTrims(map: MapData): { geometry: THREE.BufferGeometry; kind
   g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3))
   g.setIndex(idx)
   return { geometry: g, kinds }
+}
+
+// ---- wall kinds (BL-110) ----------------------------------------------------------------------------------------------------------------
+
+/** The kinds of concrete wall: today's plaster (`plain`), `brick`, `plaster` (yellow), and the perimeter skin of BL-109. */
+export const WALL_KINDS = ['plain', 'brick', 'plaster'] as const
+export type WallKind = (typeof WALL_KINDS)[number] | 'perimeter'
+export const KIND_SEED = 5
+
+/**
+ * Which kind each concrete box gets, deterministic: the perimeter (the boxes that touch the bounds), else the building whose footprint (0.6 m wider) holds the
+ * box centre, with the kind `WALL_KINDS[floor(hash(id + KIND_SEED) * 3)]`, else the cluster of touching concrete boxes with `hash(lowest index + KIND_SEED + 40)`.
+ * `info` names the kind of each building and cluster for the tests and the report. Boxes of other materials have no entry.
+ */
+export function assignKinds(map: MapData): { kinds: Map<number, WallKind>; info: { perimeter: number; building: Record<number, WallKind>; cluster: Record<number, WallKind> } } {
+  const boxes = map.boxes
+  const conc = boxes.flatMap((b, i) => (b.material === 'concrete' ? [i] : []))
+  const parent = new Map(conc.map((i) => [i, i]))
+  const find = (i: number): number => {
+    while (parent.get(i) !== i) {
+      parent.set(i, parent.get(parent.get(i)!)!)
+      i = parent.get(i)!
+    }
+    return i
+  }
+  const touch = (a: MapBox, b: MapBox): boolean => [0, 1, 2].every((k) => Math.min(a.max[k]!, b.max[k]!) - Math.max(a.min[k]!, b.min[k]!) >= -0.01)
+  for (let x = 0; x < conc.length; x++) for (let y = x + 1; y < conc.length; y++) if (touch(boxes[conc[x]!]!, boxes[conc[y]!]!)) parent.set(find(conc[y]!), find(conc[x]!))
+  const lowest = new Map<number, number>()
+  for (const i of conc) {
+    const r = find(i)
+    if (!lowest.has(r) || i < lowest.get(r)!) lowest.set(r, i)
+  }
+  const perimeter = new Set(perimeterBoxes(map))
+  const kinds = new Map<number, WallKind>()
+  const info = { perimeter: 0, building: {} as Record<number, WallKind>, cluster: {} as Record<number, WallKind> }
+  for (const i of conc) {
+    if (perimeter.has(i)) {
+      kinds.set(i, 'perimeter')
+      info.perimeter++
+      continue
+    }
+    const b = boxes[i]!
+    const cx = (b.min[0] + b.max[0]) / 2
+    const cz = (b.min[2] + b.max[2]) / 2
+    const bd = (map.buildings ?? []).find((q) => cx >= q.x0 - 0.6 && cx <= q.x1 + 0.6 && cz >= q.z0 - 0.6 && cz <= q.z1 + 0.6)
+    if (bd) {
+      const k = WALL_KINDS[Math.floor(hash(bd.id + KIND_SEED) * 3)]!
+      kinds.set(i, k)
+      info.building[bd.id] = k
+      continue
+    }
+    const root = lowest.get(find(i))!
+    const k = WALL_KINDS[Math.floor(hash(root + KIND_SEED + 40) * 3)]!
+    kinds.set(i, k)
+    info.cluster[root] = k
+  }
+  return { kinds, info }
+}
+
+// ---- flush wall dressing (BL-110) ---------------------------------------------------------------------------------------------------------
+
+export type DressKind = 'pipe' | 'conduit' | 'vent' | 'ac' | 'lamp' | 'sign'
+/** The rules of the dressing: how far out a detail may stand, how far it keeps from an opening, its lowest height above the floor, the gap under the cornice. */
+export const DRESS_RULES = { outMax: 0.05, clearOpening: 0.35, backInset: 0.01, minHeightAboveFloor: 0.42, topClearOfCornice: 0.35 }
+
+/** One detail as placed: the world box it occupies (`lo`, `hi`) and the wall it stands on (axis `a` along the wall, `t` across, which side, the plane's coordinate). */
+export interface Placed {
+  kind: DressKind
+  lo: V3
+  hi: V3
+  out: number
+  face: { a: 0 | 2; t: 0 | 2; side: 1 | -1; plane: number }
+}
+export interface Dressing {
+  geometry: THREE.BufferGeometry
+  placed: Placed[]
+  counts: Record<DressKind | 'rejected', number>
+  /** Every printed sign number, as the string of its digits. */
+  signs: string[]
+  triangles: number
+}
+
+function lcg(seed: number): () => number {
+  let s = seed >>> 0
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0
+    return s / 4294967296
+  }
+}
+
+const SEG = ['1110111', '0010010', '1011101', '1011011', '0111010', '1101011', '1101111', '1010010', '1111111', '1111011']
+
+/**
+ * Down-pipes, conduit, vents, flat AC grilles, wall lamps and door signs (invented digits), at most 5 cm proud of a wall, as one geometry that is merged into the
+ * trim mesh (same material, same draw call, no shadow cast). A detail is placed only when its volume touches no box (the host wall excepted), its
+ * back plane lies fully inside the face of its host box (so it never hangs over a doorway or a window), it keeps 0.35 m clear of every doorway and glass box in the wall plane, and
+ * it does not meet a stair run's clear volume. Deterministic: the sequence is seeded per map.
+ */
+export function buildDressing(map: MapData): Dressing {
+  const R = lcg(map.id === 'longshore' ? 31 : 62)
+  const boxes = map.boxes
+  const conc = boxes.filter((b) => b.material === 'concrete')
+  const openings: { min: V3; max: V3 }[] = boxes.filter((b) => b.material === 'glass').map((b) => ({ min: b.min as V3, max: b.max as V3 }))
+  for (const bd of map.buildings ?? []) for (const d of bd.doorways) openings.push({ min: [d.x0, 0, d.z0], max: [d.x1, 2.5, d.z1] })
+  const flights = (map.buildings ?? []).flatMap((bd) => bd.flights.map((f) => ({ min: [f.x0, f.yBottom, f.z0] as V3, max: [f.x1, f.yTop + D.flightClear, f.z1] as V3 })))
+  const pos: number[] = []
+  const nor: number[] = []
+  const col: number[] = []
+  const idx: number[] = []
+  const c = new THREE.Color()
+  const counts: Dressing['counts'] = { pipe: 0, conduit: 0, vent: 0, ac: 0, lamp: 0, sign: 0, rejected: 0 }
+  const placed: Placed[] = []
+  const signs: string[] = []
+  const T = DRESS_RULES
+
+  const inBox = (b: MapBox, x: number, y: number, z: number): boolean => x > b.min[0] - 1e-4 && x < b.max[0] + 1e-4 && y > b.min[1] - 1e-4 && y < b.max[1] + 1e-4 && z > b.min[2] - 1e-4 && z < b.max[2] + 1e-4
+  const overlap = (lo: V3, hi: V3, o: { min: V3; max: V3 }, pad = 0): boolean => [0, 1, 2].every((k) => Math.min(hi[k]!, o.max[k]! + pad) - Math.max(lo[k]!, o.min[k]! - pad) > 1e-4)
+
+  interface Face { a: 0 | 2; t: 0 | 2; side: 1 | -1; plane: number; a0: number; a1: number; y0: number; y1: number }
+  const faceOf = (h: MapBox, side: 1 | -1): Face => {
+    const dx = h.max[0] - h.min[0]
+    const dz = h.max[2] - h.min[2]
+    const a = dx >= dz ? 0 : 2
+    const t = a === 0 ? 2 : 0
+    return { a, t, side, plane: side > 0 ? h.max[t] : h.min[t], a0: h.min[a], a1: h.max[a], y0: h.min[1], y1: h.max[1] }
+  }
+  /** The world box of a detail on a face: u0..u1 along, y0..y1, out o. */
+  const aabb = (f: Face, u0: number, u1: number, y0: number, y1: number, o: number): { lo: V3; hi: V3 } => {
+    const lo: V3 = [0, y0, 0]
+    const hi: V3 = [0, y1, 0]
+    lo[f.a] = u0
+    hi[f.a] = u1
+    if (f.side > 0) {
+      lo[f.t] = f.plane + 0.002
+      hi[f.t] = f.plane + o
+    } else {
+      lo[f.t] = f.plane - o
+      hi[f.t] = f.plane - 0.002
+    }
+    return { lo, hi }
+  }
+  const valid = (f: Face, host: MapBox, u0: number, u1: number, y0: number, y1: number, o: number): boolean => {
+    const { lo, hi } = aabb(f, u0, u1, y0, y1, o)
+    if (u0 < f.a0 + 0.1 || u1 > f.a1 - 0.1) return false
+    if (y0 < T.minHeightAboveFloor || y1 > f.y1 - T.topClearOfCornice) return false
+    for (const b of boxes) if (b !== host && overlap(lo, hi, b)) return false
+    for (const fl of flights) if (overlap(lo, hi, fl)) return false
+    // the back plane must lie fully inside the face of the host box: the corners and the middle just inside the wall plane are in it
+    const back = (u: number, y: number): boolean => {
+      const p: V3 = [0, y, 0]
+      p[f.a] = u
+      p[f.t] = f.plane - f.side * T.backInset
+      return inBox(host, p[0], p[1], p[2])
+    }
+    const um = (u0 + u1) / 2
+    const ym = (y0 + y1) / 2
+    for (const [u, y] of [[u0, y0], [u1, y0], [u0, y1], [u1, y1], [um, ym]] as [number, number][]) if (!back(u, y)) return false
+    // clear of openings in the wall plane (doorways, glass), including the frame bars
+    const wlo: V3 = [...lo]
+    const whi: V3 = [...hi]
+    wlo[f.t] = f.plane - 0.6
+    whi[f.t] = f.plane + 0.6
+    for (const o2 of openings) if (overlap(wlo, whi, o2, T.clearOpening)) return false
+    return true
+  }
+
+  // ---- geometry writers ----
+  const FACES6: [V3, V3[]][] = FACES
+  /** A box from the wall plane out: `o0`..`o1` are distances from the plane. The face against the wall is left out (10 triangles a box, not 12). */
+  const boxAt = (f: Face, u0: number, u1: number, y0: number, y1: number, o0: number, o1: number, hex: number): void => {
+    const lo: V3 = [0, y0, 0]
+    const hi: V3 = [0, y1, 0]
+    lo[f.a] = u0
+    hi[f.a] = u1
+    if (f.side > 0) {
+      lo[f.t] = f.plane + o0
+      hi[f.t] = f.plane + o1
+    } else {
+      lo[f.t] = f.plane - o1
+      hi[f.t] = f.plane - o0
+    }
+    c.setHex(hex)
+    const hidden: V3 = [0, 0, 0]
+    hidden[f.t] = -f.side
+    for (const [n, vs] of FACES6) {
+      if (n[0] === hidden[0] && n[1] === hidden[1] && n[2] === hidden[2]) continue
+      const base = pos.length / 3
+      for (const v of vs) {
+        pos.push(v[0] ? hi[0] : lo[0], v[1] ? hi[1] : lo[1], v[2] ? hi[2] : lo[2])
+        nor.push(...n)
+        col.push(c.r, c.g, c.b)
+      }
+      idx.push(base, base + 1, base + 2, base, base + 2, base + 3)
+    }
+  }
+  /** A flat quad facing out of the wall at distance o from the plane (a painted or printed mark). */
+  const quadAt = (f: Face, u0: number, u1: number, y0: number, y1: number, o: number, hex: number): void => {
+    c.setHex(hex)
+    const base = pos.length / 3
+    const n: V3 = [0, 0, 0]
+    n[f.t] = f.side
+    const pts: [number, number][] = [[u0, y0], [u1, y0], [u1, y1], [u0, y1]]
+    const order = f.side * (f.a === 0 ? 1 : -1) > 0 ? pts : pts.slice().reverse()
+    for (const [u, y] of order) {
+      const p: V3 = [0, y, 0]
+      p[f.a] = u
+      p[f.t] = f.plane + f.side * o
+      pos.push(...p)
+      nor.push(...n)
+      col.push(c.r, c.g, c.b)
+    }
+    idx.push(base, base + 1, base + 2, base, base + 2, base + 3)
+  }
+  const digit = (f: Face, u: number, y: number, w: number, h: number, d: number, o: number, hex: number): void => {
+    const t = w * 0.2
+    const bits = SEG[d]!
+    const flip = f.side * (f.a === 0 ? 1 : -1) < 0
+    const U = (x0: number, x1: number): [number, number] => (flip ? [u + w - x1, u + w - x0] : [u + x0, u + x1])
+    const rects: [number, number, number, number][] = [[0, w, h - t, h], [0, t, h / 2, h], [w - t, w, h / 2, h], [0, w, h / 2 - t / 2, h / 2 + t / 2], [0, t, 0, h / 2], [w - t, w, 0, h / 2], [0, w, 0, t]]
+    rects.forEach((r, i) => {
+      if (bits[i] === '1') {
+        const [p, q] = U(r[0], r[1])
+        quadAt(f, p, q, y + r[2], y + r[3], o, hex)
+      }
+    })
+  }
+
+  const dressFace = (host: MapBox, side: 1 | -1): void => {
+    const f = faceOf(host, side)
+    // the outer face of a perimeter wall looks out of the map: nobody sees it from inside, so it gets nothing
+    if (side > 0 ? f.plane >= map.bounds.max[f.t] - 0.01 : f.plane <= map.bounds.min[f.t] + 0.01) return
+    const len = f.a1 - f.a0
+    const top = Math.min(f.y1 - T.topClearOfCornice, 7.0)
+    const place = (kind: DressKind, u0: number, u1: number, y0: number, y1: number, o: number, draw: () => void): void => {
+      if (valid(f, host, u0, u1, y0, y1, o)) {
+        draw()
+        counts[kind]++
+        const { lo, hi } = aabb(f, u0, u1, y0, y1, o)
+        placed.push({ kind, lo, hi, out: o, face: { a: f.a, t: f.t, side: f.side, plane: f.plane } })
+      } else counts.rejected++
+    }
+    // down-pipes: one about every 7 m, from above the plinth to the cornice (the whole run must be backed)
+    for (let u = f.a0 + 1.5 + R() * 6; u < f.a1 - 1.5; u += 11 + R() * 7) {
+      const w = 0.09
+      const y0 = T.minHeightAboveFloor
+      const y1 = Math.min(top, f.y0 + 5.2)
+      if (y1 - y0 < 1.5) continue
+      place('pipe', u, u + w, y0, y1, 0.045, () => {
+        boxAt(f, u, u + w, y0, y1, 0.002, 0.045, 0x59615f)
+        for (let y = y0 + 0.9; y < y1 - 0.3; y += 1.9) boxAt(f, u - 0.03, u + w + 0.03, y, y + 0.05, 0.002, 0.05, 0x3f4543)
+      })
+    }
+    // conduit and cable runs: 1.5 to 4 m long, between 2.2 and 3.4 m
+    const nCond = Math.floor(len / 16)
+    for (let i = 0; i < nCond; i++) {
+      const l = 1.5 + R() * 2.5
+      const u = f.a0 + 0.6 + R() * Math.max(0.1, len - l - 1.2)
+      const y = 2.2 + R() * 1.2
+      place('conduit', u, u + l, y, y + 0.05, 0.045, () => boxAt(f, u, u + l, y, y + 0.05, 0.002, 0.045, 0x2d3130))
+    }
+    // vents and AC grilles (a flat 5 cm panel)
+    const nVent = Math.floor(len / 11)
+    for (let i = 0; i < nVent; i++) {
+      const ac = R() < 0.4
+      const w = ac ? 0.8 : 0.5
+      const h = ac ? 0.55 : 0.35
+      const u = f.a0 + 0.6 + R() * Math.max(0.1, len - w - 1.2)
+      const y = ac ? 2.2 + R() * 1.0 : 0.9 + R() * 2.2
+      place(ac ? 'ac' : 'vent', u, u + w, y, y + h, ac ? 0.05 : 0.035, () => {
+        boxAt(f, u, u + w, y, y + h, 0.002, ac ? 0.045 : 0.03, ac ? 0xaeb1ad : 0x474b49)
+        const n = ac ? 4 : 3
+        for (let k = 0; k < n; k++) {
+          const yy = y + 0.07 + (k * (h - 0.14)) / n
+          boxAt(f, u + 0.05, u + w - 0.05, yy, yy + (ac ? 0.025 : 0.02), ac ? 0.045 : 0.03, ac ? 0.05 : 0.035, ac ? 0x4a4e4c : 0x1d201f)
+        }
+      })
+    }
+    // wall lamps: a bracket and a small housing
+    const nLamp = Math.floor(len / 16)
+    for (let i = 0; i < nLamp; i++) {
+      const u = f.a0 + 1 + R() * Math.max(0.1, len - 2)
+      const y = 2.5 + R() * 0.6
+      place('lamp', u, u + 0.2, y, y + 0.14, 0.05, () => {
+        boxAt(f, u + 0.08, u + 0.12, y + 0.05, y + 0.09, 0.002, 0.03, 0x2b2e2d)
+        boxAt(f, u, u + 0.2, y, y + 0.14, 0.03, 0.05, 0xcfcbbf)
+      })
+    }
+  }
+
+  for (const host of conc) {
+    const dx = host.max[0] - host.min[0]
+    const dz = host.max[2] - host.min[2]
+    if (Math.min(dx, dz) > 1.2 || Math.max(dx, dz) < 2.5 || host.max[1] - host.min[1] < 2.6 || host.min[1] > 0.1) continue
+    dressFace(host, 1)
+    dressFace(host, -1)
+  }
+  // signs beside the doorways (invented numbers): a plate and a numeral, both flat; one on each side of each doorway, on both wall faces
+  const SW = 0.75
+  const SH = 0.45
+  for (const bd of map.buildings ?? []) {
+    for (const d of bd.doorways) {
+      const alongX = d.z1 - d.z0 < d.x1 - d.x0
+      const a = alongX ? 0 : 2
+      const lo = alongX ? d.x0 : d.z0
+      const hi = alongX ? d.x1 : d.z1
+      for (const u of [hi + 0.5 + R() * 0.3, lo - 0.5 - SW - R() * 0.3]) {
+        const host = conc.find((b) => (alongX ? Math.abs(b.max[2] - d.z1) < 0.05 : Math.abs(b.max[0] - d.x1) < 0.05) && b.min[a]! <= u && b.max[a]! >= u + SW)
+        if (!host) {
+          counts.rejected++
+          continue
+        }
+        for (const side of [1, -1] as const) {
+          const f = faceOf(host, side)
+          const y = 1.7
+          if (valid(f, host, u, u + SW, y, y + SH, 0.02)) {
+            boxAt(f, u, u + SW, y, y + SH, 0.002, 0.02, [0x2f5d4a, 0xd5d2c4, 0x31363a][Math.floor(R() * 3)]!)
+            const d1 = Math.floor(R() * 9) + 1
+            digit(f, u + 0.12, y + 0.08, 0.2, 0.29, d1, 0.0235, 0xe9e6d8)
+            let text = `${d1}`
+            if (R() < 0.6) {
+              const d2 = Math.floor(R() * 10)
+              digit(f, u + 0.42, y + 0.08, 0.2, 0.29, d2, 0.0235, 0xe9e6d8)
+              text += `${d2}`
+            }
+            signs.push(text)
+            counts.sign++
+            const { lo: blo, hi: bhi } = aabb(f, u, u + SW, y, y + SH, 0.02)
+            placed.push({ kind: 'sign', lo: blo, hi: bhi, out: 0.02, face: { a: f.a, t: f.t, side: f.side, plane: f.plane } })
+          } else counts.rejected++
+        }
+      }
+    }
+  }
+  const g = new THREE.BufferGeometry()
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3))
+  g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3))
+  g.setIndex(idx)
+  return { geometry: g, placed, counts, signs, triangles: idx.length / 3 }
 }

@@ -203,7 +203,6 @@ export const WORLD = { floorHeight: 3.4, slab: 0.2 } as const
 // DESIGN.md section 4
 export const MATCH = {
   duration: 600,
-  tdmKills: 50,
   controlScore: 200,
   respawn: 3,
   captureRadius: 4,

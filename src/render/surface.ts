@@ -5,6 +5,7 @@
 // Every vertex carries the kind in the attribute `mk` and the occlusion in `bao`. Nothing moves: no time uniform.
 import * as THREE from 'three'
 import type { Team } from '../sim/state'
+import { skyEnvironmentMaterial } from './sky'
 import { FIGURE_DETAIL, type FigureDetail, type FigurePack } from './world'
 
 /** The material kinds (the value of the vertex attribute `mk`). 5 was the prototype's skin kind and is not used: a soldier has no skin. 8 is leather (gloves, boots). */
@@ -227,18 +228,21 @@ const targets = new WeakMap<THREE.WebGLRenderer, THREE.WebGLRenderTarget>()
  * renderer; `rebuild` makes a new one (the map lives in a render target that a lost WebGL context takes with it). It is set as `envMap` on
  * the figure and gun materials only: `scene.environment` stays null and the world is unchanged.
  */
-export function figureEnvironment(renderer: THREE.WebGLRenderer, rebuild = false): THREE.Texture {
+export function figureEnvironment(renderer: THREE.WebGLRenderer, rebuild = false, sky: THREE.Texture | null = null): THREE.Texture {
   const old = environments.get(renderer)
   if (old && !rebuild) return old
   const scene = new THREE.Scene()
   const dome = new THREE.Mesh(
     new THREE.SphereGeometry(10, 32, 16),
-    new THREE.ShaderMaterial({
-      side: THREE.BackSide,
-      vertexShader: 'varying vec3 d; void main(){ d = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
-      fragmentShader:
-        'varying vec3 d; void main(){ float u = normalize(d).y; vec3 top = vec3(0.18,0.45,0.85); vec3 hor = vec3(0.8,0.9,0.97); vec3 gr = vec3(0.55,0.5,0.4); vec3 c = u > 0.0 ? mix(hor, top, pow(u, 0.6)) : mix(hor, gr, smoothstep(0.0, 0.2, -u)); gl_FragColor = vec4(c, 1.0); }',
-    }),
+    // BL-108: with the photographed sky the bake reads the same picture as the dome; the gradient below is the fallback
+    sky
+      ? skyEnvironmentMaterial(sky)
+      : new THREE.ShaderMaterial({
+          side: THREE.BackSide,
+          vertexShader: 'varying vec3 d; void main(){ d = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
+          fragmentShader:
+            'varying vec3 d; void main(){ float u = normalize(d).y; vec3 top = vec3(0.18,0.45,0.85); vec3 hor = vec3(0.8,0.9,0.97); vec3 gr = vec3(0.55,0.5,0.4); vec3 c = u > 0.0 ? mix(hor, top, pow(u, 0.6)) : mix(hor, gr, smoothstep(0.0, 0.2, -u)); gl_FragColor = vec4(c, 1.0); }',
+        }),
   )
   scene.add(dome)
   const pmrem = new THREE.PMREMGenerator(renderer)

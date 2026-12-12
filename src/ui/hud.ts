@@ -3,6 +3,8 @@
 import type { MapData, Vec3 } from '../map/map'
 import { actorName, clockText, crosshairGap, mapBoxModel, radarModel, resultOf, scopeShown, type MapBoxModel, type RadarModel } from '../sim/selectors'
 import type { Actor, SimEvent, SimState } from '../sim/state'
+import { FX } from '../render/fxflag'
+import { MOTION } from '../render/motion'
 import { FEEDBACK, GUN_NAMES, HEALTH, HEALTH_BAR, KILL_FEED } from '../sim/tuning'
 
 export interface Hud {
@@ -11,6 +13,8 @@ export interface Hud {
   update(state: SimState, events: SimEvent[], dtMs: number): void
   /** Shows or hides the scoreboard (BL-47). */
   setScoreboard(open: boolean): void
+  /** The sound status word (BL-112): 'starting', 'on', 'blocked' or 'muted', shown small and always. Passed in by main.ts (the HUD imports no audio). */
+  setSound(status: string): void
 }
 
 interface Arc {
@@ -18,6 +22,9 @@ interface Arc {
   ageMs: number
   el: HTMLElement
 }
+
+/** BL-116 C7 (proposed): the vignette under 35 hp (edge alpha `low` plus or minus `swing`, period in ms) and the pulse of a hit (alpha, ms). */
+export const VIGNETTE = { low: 0.2, swing: 0.05, periodMs: 1000, hurt: 0.55, hurtMs: 400 }
 
 const RESULT_TEXT = { win: 'Victory', loss: 'Defeat', draw: 'Draw' } as const
 
@@ -69,10 +76,21 @@ export function createHud(doc: Document, map: MapData, parent: HTMLElement = doc
   const health = el(doc, root, 'health', 'left:32px;bottom:24px;width:220px;height:22px;background:rgba(10,12,14,0.6);border:1px solid #000')
   const healthBar = el(doc, health, 'health-bar', 'left:0;top:0;height:100%;width:100%;background:#4fb86a')
   const healthValue = el(doc, health, 'health-value', 'left:8px;top:-2px;font-size:20px;text-shadow:0 0 4px #000', '100')
+  const sound = el(doc, root, 'sound-status', 'right:12px;top:8px;font-size:12px;font-weight:400;opacity:0.7;text-shadow:0 0 3px #000', 'Sound starting')
   const ammo = el(doc, root, 'ammo', 'right:32px;bottom:24px;text-shadow:0 0 4px #000', '0')
   // Three slot labels above the ammo line (BL-90); `slot-active` marks the gun in hand.
   const slotLabels = [1, 2, 3].map((n) => el(doc, root, `slot-${n}`, `right:${32 + (3 - n) * 130}px;bottom:64px;font-size:16px;text-shadow:0 0 4px #000;opacity:0.6`))
-  const flash = el(doc, root, 'muzzle-flash', 'left:50%;bottom:0;width:160px;height:120px;margin-left:-80px;opacity:0;background:radial-gradient(#ffe9a0,#ffb04000 70%)')
+  // BL-113: with FX on the muzzle flash is drawn in the world and on the gun, so the CSS blob is not made; with FX off it is today's
+  const flash = FX.enabled ? null : el(doc, root, 'muzzle-flash', 'left:50%;bottom:0;width:160px;height:120px;margin-left:-80px;opacity:0;background:radial-gradient(#ffe9a0,#ffb04000 70%)')
+  // BL-116 C7: a red edge vignette, a radial-gradient overlay div like the arcs (no CSS filter on the canvas, no desaturation), and a static corner darkening of 10 %
+  // on #app (CSS, not a post pass). With MOTION off neither exists.
+  const vignette = MOTION.enabled ? el(doc, root, 'damage-vignette', 'inset:0;opacity:0;background:radial-gradient(ellipse at center,rgba(224,32,32,0) 55%,rgba(224,32,32,1) 100%)') : null
+  if (MOTION.enabled && !doc.querySelector('style[data-test="corner-darkening"]')) {
+    const st = doc.createElement('style')
+    st.dataset.test = 'corner-darkening'
+    st.textContent = '#app::after{content:"";position:fixed;inset:0;pointer-events:none;background:radial-gradient(ellipse at center,rgba(0,0,0,0) 55%,rgba(0,0,0,0.1) 100%)}'
+    doc.head.appendChild(st)
+  }
   const marker = el(doc, root, 'hitmarker', 'left:50%;top:50%;width:0;height:0;opacity:0;color:#fff;text-shadow:0 0 3px #000', '×')
   const arcs = el(doc, root, 'damage-arcs', 'left:50%;top:50%;width:0;height:0')
   const bar = el(doc, root, 'match-bar', 'left:50%;top:12px;transform:translateX(-50%);text-align:center;text-shadow:0 0 4px #000')
@@ -105,6 +123,8 @@ export function createHud(doc: Document, map: MapData, parent: HTMLElement = doc
   end.appendChild(endContinue)
 
   let flashMs = 0
+  let clockMs = 0 // the HUD's own clock for the low-health pulse
+  let hurtMs = 0 // time left of the hit pulse of the vignette
   let markerMs = 0
   let markerKind: 'hit' | 'kill' | '' = ''
   const live: Arc[] = []
@@ -322,10 +342,11 @@ export function createHud(doc: Document, map: MapData, parent: HTMLElement = doc
 
   const onEvent = (ev: SimEvent, state: SimState): void => {
     const me = state.player.id
-    if (ev.type === 'shot' && ev.actorId === me && !ev.suppressed) flashMs = FEEDBACK.muzzleFlash * 1000
+    if (ev.type === 'shot' && ev.actorId === me && !ev.suppressed && flash) flashMs = FEEDBACK.muzzleFlash * 1000
     else if (ev.type === 'hit' && ev.actorId === me && ev.targetId !== undefined && ev.targetId !== me) showMarker('hit')
     else if (ev.type === 'kill' && ev.actorId === me && ev.targetId !== me) showMarker('kill')
     if (ev.type === 'kill') addKillLine(ev, state)
+    if (ev.type === 'hit' && ev.targetId === me && ev.actorId !== me) hurtMs = VIGNETTE.hurtMs
     if (ev.type === 'hit' && ev.targetId === me && ev.actorId !== me) {
       // A bullet points to the shooter; an explosion, shell or drone hit has no zone and points to the blast position (BL-26).
       const shooter = ev.zone ? state.bots.find((b) => b.id === ev.actorId) : undefined
@@ -340,6 +361,9 @@ export function createHud(doc: Document, map: MapData, parent: HTMLElement = doc
 
   return {
     root,
+    setSound(status) {
+      sound.textContent = `Sound ${status}`
+    },
     setScoreboard(open) {
       boardOpen = open
       board.style.display = open ? 'block' : 'none'
@@ -398,8 +422,21 @@ export function createHud(doc: Document, map: MapData, parent: HTMLElement = doc
       })
 
       flashMs = Math.max(0, flashMs - dtMs)
-      flash.classList.toggle('on', flashMs > 0)
-      flash.style.opacity = flashMs > 0 ? '1' : '0'
+      if (flash) {
+        flash.classList.toggle('on', flashMs > 0)
+        flash.style.opacity = flashMs > 0 ? '1' : '0'
+      }
+      if (vignette) {
+        clockMs += dtMs
+        hurtMs = Math.max(0, hurtMs - dtMs)
+        const hp = state.player.alive ? state.player.hp : 0
+        const low = state.player.alive && hp < HEALTH_BAR.lowHp
+        // edge alpha 0.2 under 35 hp, pulsing between 0.15 and 0.25 with a period of 1.0 s; a hit lights it up for a moment
+        const base = low ? VIGNETTE.low + VIGNETTE.swing * Math.sin((2 * Math.PI * clockMs) / VIGNETTE.periodMs) : 0
+        const alpha = Math.max(base, (hurtMs / VIGNETTE.hurtMs) * VIGNETTE.hurt)
+        vignette.style.opacity = String(alpha)
+        vignette.dataset.alpha = String(alpha)
+      }
 
       markerMs = Math.max(0, markerMs - dtMs)
       if (markerMs === 0) markerKind = ''

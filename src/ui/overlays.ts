@@ -2,6 +2,22 @@
 import { DEFAULT_START, type Game, openLoadout, parseStartParams, pauseGame, resumeGame, startMatch } from '../game'
 import { GUNS, GUN_NAMES } from '../sim/tuning'
 
+/** The two calls of the sound module the overlays make (BL-112): the Start click is the user gesture that creates and resumes the context. */
+export interface UiAudio {
+  startAudio(): Promise<void>
+  uiTick(): void
+}
+
+/** Runs a sound call; an error, thrown or from a rejected promise (F4), becomes one console.warn and never stops the click handler or becomes a page error. */
+function safely(fn: () => void | Promise<void>): void {
+  const warn = (e: unknown): void => console.warn(`audio failed: ${e instanceof Error ? e.message : String(e)}`)
+  try {
+    void Promise.resolve(fn()).catch(warn)
+  } catch (e) {
+    warn(e)
+  }
+}
+
 export interface Ui {
   startOverlay: HTMLElement
   resumeOverlay: HTMLElement
@@ -92,10 +108,13 @@ function loadoutScreen(doc: Document, game: Game, start: () => void): { screen: 
  * the match starts at once, live and with no pointer lock (C7). `randomSeed` picks the seed of a click start.
  * Without parameters the start overlay opens the loadout screen and `loadout-start` begins the match.
  */
-export function createUi(game: Game, doc: Document, requestLock: () => void, search: string, randomSeed: () => number): Ui {
+export function createUi(game: Game, doc: Document, requestLock: () => void, search: string, randomSeed: () => number, audio?: UiAudio): Ui {
   const startOverlay = overlay(doc, 'start-overlay', 'Click to start')
   const resumeOverlay = overlay(doc, 'resume-overlay', 'Click to resume')
   const loadout = loadoutScreen(doc, game, () => {
+    // a sound error never blocks the start of a match
+    safely(() => audio?.startAudio())
+    safely(() => audio?.uiTick())
     requestLock()
     startMatch(game, { ...DEFAULT_START, seed: randomSeed() })
   })
@@ -106,8 +125,12 @@ export function createUi(game: Game, doc: Document, requestLock: () => void, sea
     loadout.sync()
   }
   game.onChange = refresh
-  startOverlay.addEventListener('click', () => openLoadout(game))
+  startOverlay.addEventListener('click', () => {
+    safely(() => audio?.startAudio())
+    openLoadout(game)
+  })
   resumeOverlay.addEventListener('click', () => {
+    safely(() => audio?.startAudio())
     requestLock()
     resumeGame(game)
   })

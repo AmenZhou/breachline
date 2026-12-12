@@ -1,0 +1,102 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>body{margin:0;background:#000}canvas{display:block}</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://breach.local/three/build/three.module.js",
+  "three/examples/jsm/": "https://breach.local/three/examples/jsm/"
+} }
+</script>
+<div id="wrap"></div>
+<script type="module">
+// today = the worktree (a9625d5) untouched; new = the same scene built by the game, then the prototype applied. Same camera for both.
+import * as THREE from 'three'
+import { verticalFov } from 'https://breach.local/src/settings.ts'
+import * as scene from 'https://breach.local/src/render/scene.ts'
+import * as look from 'https://breach.local/src/render/look.ts'
+import * as actors from 'https://breach.local/src/render/actors.ts'
+import * as surface from 'https://breach.local/src/render/surface.ts'
+import * as worldmod from 'https://breach.local/src/render/world.ts'
+import { loadNewSets, loadSky } from '/proto/assets.js'
+import { skyEnvironment } from '/proto/sky.js'
+import * as proto from '/proto/proto.js'
+
+const canvas = document.createElement('canvas')
+document.getElementById('wrap').appendChild(canvas)
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true })
+renderer.setPixelRatio(1)
+look.applyRendererLook(renderer)
+const envToday = surface.figureEnvironment(renderer)
+const gameTex = await worldmod.loadWorldTextures()
+const ctx = { sky: await loadSky(), sets: await loadNewSets(), world: gameTex }
+const L = proto.lightNumbers(ctx.sky)
+const envNew = skyEnvironment(renderer, ctx.sky, L.azimuth, L.fogLinear)
+const maps = new Map()
+const scenes = new Map()
+async function getMap(name) {
+  if (!maps.has(name)) maps.set(name, await (await fetch(`https://breach.local/maps/${name}.json`)).json())
+  return maps.get(name)
+}
+async function sceneFor(variant, mapName, items) {
+  const key = `${variant}/${mapName}/${JSON.stringify(items ?? null)}`
+  if (scenes.has(key)) return scenes.get(key)
+  const map = await getMap(mapName)
+  const built = scene.buildScene(map, gameTex)
+  let stats = {}
+  if (variant === 'new') stats = proto.apply(built.scene, map, mapName, ctx, items ?? proto.ALL)
+  const r = { scene: built.scene, stats }
+  scenes.set(key, r)
+  return r
+}
+const fakeActor = (id, b) => ({ id, team: b.team, pos: b.pos, vel: [0, 0, 0], yaw: b.yaw, alive: true, weapon: 'kestrel', stance: 'stand', ...(b.over ?? {}) })
+function camera(c, w, h, fullW, fullH) {
+  const cam = new THREE.PerspectiveCamera(c.vfov ?? verticalFov(c.hfov ?? 90, (fullW ?? w) / (fullH ?? h), 1), (fullW ?? w) / (fullH ?? h), 0.05, 300)
+  cam.position.set(...c.pos)
+  if (c.look) cam.lookAt(...c.look)
+  else cam.rotation.set(c.pitch ?? 0, c.yaw, 0, 'YXZ')
+  if (fullW) cam.setViewOffset(fullW, fullH, c.offX ?? (fullW - w) / 2, c.offY ?? (fullH - h) / 2, w, h)
+  cam.updateProjectionMatrix()
+  return cam
+}
+// cfg: { map, w, h, panels: [{ variant, items?, bots? }], cam, bots }; panels go left to right
+async function run(cfg) {
+  const cols = cfg.panels.length
+  renderer.setSize(cols * cfg.w, cfg.h)
+  renderer.setScissorTest(true)
+  const out = []
+  for (let i = 0; i < cols; i++) {
+    const p = cfg.panels[i]
+    const { scene: sc, stats } = await sceneFor(p.variant, cfg.map, p.items)
+    renderer.shadowMap.needsUpdate = true
+    const pc = p.cam ?? cfg.cam
+    const cam = camera(pc, cfg.w, cfg.h, cfg.full?.[0], cfg.full?.[1])
+    sc.add(cam)
+    const views = actors.createActorViews(p.variant === 'new' ? envNew : envToday)
+    const bots = (p.bots ?? cfg.bots ?? []).map((b, k) => fakeActor(k + 1, b))
+    const state = { player: { id: 999, alive: true, pos: pc.pos, weapon: 'kestrel', ads: false, adsT: 0 }, bots, tick: 0, projectiles: [], drones: [], events: [] }
+    views.update(state, 0)
+    sc.add(views.group)
+    scene.followCamera(sc, cam)
+    renderer.setViewport(i * cfg.w, 0, cfg.w, cfg.h)
+    renderer.setScissor(i * cfg.w, 0, cfg.w, cfg.h)
+    renderer.render(sc, cam)
+    out.push({ variant: p.variant, calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, stats })
+    sc.remove(views.group, cam)
+  }
+  return out
+}
+function png(x = 0, y = 0, w = canvas.width, h = canvas.height, scale = 1) {
+  const c = document.createElement('canvas')
+  c.width = w * scale; c.height = h * scale
+  const g = c.getContext('2d')
+  g.imageSmoothingEnabled = false
+  g.drawImage(canvas, x, y, w, h, 0, 0, w * scale, h * scale)
+  return c.toDataURL('image/png').split(',')[1]
+}
+import { armMean } from '/proto/assets.js'
+window.armStats = () => ({ ...Object.fromEntries(Object.entries(ctx.sets).map(([k, s]) => [k, armMean(s.arm)])), ...Object.fromEntries(Object.entries(gameTex).map(([k, s]) => [`game-${k}`, armMean(s.arm)])) })
+window.run = run
+window.png = png
+window.ctxInfo = () => ({ sunPixel: ctx.sky.sunPixel, sunElevDeg: ctx.sky.sunElevDeg, sunAzimuthRad: ctx.sky.sunAzimuthRad, L: { ...L, dir: L.dir.toArray() }, sets: Object.fromEntries(Object.entries(ctx.sets).map(([k, s]) => [k, { mean: s.mean, norm: s.norm, p5: s.p5, p95: s.p95 }])) })
+window.ready = true
+</script>

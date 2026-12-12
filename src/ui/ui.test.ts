@@ -277,3 +277,55 @@ describe('parseStartParams', () => {
     expect(game.state.mapId).toBe('saltworks')
   })
 })
+
+describe('the Start click with sound (BL-112)', () => {
+  it('the loadout Start handler reaches requestLock and startMatch with audio enabled, and also when the audio throws (one console.warn, never a blocked match)', () => {
+    const ok = { startAudio: vi.fn(() => Promise.resolve()), uiTick: vi.fn() }
+    createUi(game, document, requestLock, '', () => 4242, ok)
+    document.querySelector<HTMLElement>('[data-test="start-overlay"]')!.click()
+    q('loadout-start').click()
+    expect(ok.startAudio).toHaveBeenCalled()
+    expect(ok.uiTick).toHaveBeenCalled()
+    expect(requestLock).toHaveBeenCalledTimes(1)
+    expect(game.state.phase).toBe('live')
+    // a sound that throws
+    document.body.innerHTML = ''
+    game = createGame(saltworks)
+    requestLock = vi.fn<() => void>()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const bad = { startAudio: vi.fn(() => Promise.resolve()), uiTick: vi.fn(() => { throw new Error('InvalidStateError') }) }
+    createUi(game, document, requestLock, '', () => 4242, bad)
+    document.querySelector<HTMLElement>('[data-test="start-overlay"]')!.click()
+    q('loadout-start').click()
+    expect(requestLock).toHaveBeenCalledTimes(1)
+    expect(game.state.phase).toBe('live')
+    expect(warn).toHaveBeenCalledTimes(1)
+    warn.mockRestore()
+  })
+
+  it('the loadout Start handler reaches requestLock and startMatch when startAudio throws at once and when it rejects: one console.warn per audio call, no unhandled rejection (code review 1 F4, BL-112)', async () => {
+    const unhandled = vi.fn()
+    process.on('unhandledRejection', unhandled)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const cases = [
+      () => { throw new Error('sync throw') },
+      () => Promise.reject(new Error('rejected')),
+    ]
+    for (const startAudio of cases) {
+      document.body.innerHTML = ''
+      game = createGame(saltworks)
+      requestLock = vi.fn<() => void>()
+      warn.mockClear()
+      createUi(game, document, requestLock, '', () => 4242, { startAudio, uiTick: vi.fn() })
+      document.querySelector<HTMLElement>('[data-test="start-overlay"]')!.click()
+      q('loadout-start').click()
+      await new Promise((r) => setTimeout(r, 0))
+      expect(requestLock).toHaveBeenCalledTimes(1)
+      expect(game.state.phase).toBe('live')
+      expect(warn).toHaveBeenCalledTimes(2) // one per click that starts the audio: the start overlay and the loadout Start
+    }
+    expect(unhandled).not.toHaveBeenCalled()
+    process.off('unhandledRejection', unhandled)
+    warn.mockRestore()
+  })
+})
