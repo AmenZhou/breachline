@@ -1,8 +1,8 @@
 # Breachline v1 — Contracts
 
-The exact interfaces and tables that the requirements in [requirements.md](./requirements.md) point to: time and units, files, body, coordinates, movement, aim and weapon timing, input frame, events, the debug API, the map schema, bots, the unlock catalogue, metrics, banned names and the agent log. Added 2026-12-02 for spec-review round 1; revised for rounds 2 and 3.
+The exact interfaces and tables that the requirements in [requirements/](./requirements/) (index: [requirements.md](./requirements.md)) point to: time and units, files, body, coordinates, movement, aim and weapon timing, input frame, events, the debug API, the map schema, bots, the unlock catalogue, metrics, banned names and the agent log. Added 2026-12-02 for spec-review round 1; revised for rounds 2 and 3.
 
-Status: every value here that is not an owner decision is an orchestrator default, so each is marked "(default; owner may change at PLAYTEST)" and the requirement that cites it stays Proposed. Owner decisions are listed in requirements.md "Decisions 2026-12-02".
+Status: every value here that is not an owner decision is an orchestrator default, so each is marked "(default; owner may change at PLAYTEST)" and the requirement that cites it stays Proposed. Owner decisions of 2026-12-02 are listed in [requirements/open-questions.md](./requirements/open-questions.md), "Open questions for the owner"; later ones are in the Decisions table of [README.md](./README.md).
 
 ---
 
@@ -23,7 +23,7 @@ Status: every value here that is not an owner decision is an orchestrator defaul
 - Selectors in `src/sim/selectors.ts` (pure, read-only): `spread(state, actorId)`, `adsZoom(state, actorId)`, `visibleOnMinimap(state, viewerId)`, `crosshairGap(state)`, and (gameplay pass, BL-79, Building) `scopeShown(state, actorId)`, used by both the HUD and render.
 - `src/sim/save.ts` takes an injected `{getItem, setItem}` storage object; the browser passes `localStorage`. `src/sim/progression.ts` is pure.
 - DOM tests (hud, ui, settings, audio) run under the `happy-dom` Vitest environment, set per file with `// @vitest-environment happy-dom`. The dev dependency `happy-dom` is installed in M0. Web Audio is stubbed in the audio tests (M5: `src/audio.ts` and its tests do not exist in the gameplay-pass branch).
-- Tests sit next to their sources as `*.test.ts` (for example `src/sim/weapons.test.ts`). In requirements.md a test named `weapons.test.ts › …` means `src/sim/weapons.test.ts`. (default; owner may change at PLAYTEST)
+- Tests sit next to their sources as `*.test.ts` (for example `src/sim/weapons.test.ts`). In the requirements a test named `weapons.test.ts › …` means `src/sim/weapons.test.ts`. (default; owner may change at PLAYTEST)
 - Dev server: `npm run dev` serves `http://localhost:5180`. (default; owner may change at PLAYTEST)
 - The full file tree is in DESIGN.md §13.
 

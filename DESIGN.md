@@ -3,7 +3,7 @@
 > Working title. A fast, arcade-style military first-person shooter for the browser.
 > Same genre and feel as modern military FPS games, but its own world, names, maps and look.
 > Status: specs approved 2026-12-02 (see specs/); being built on feature/breachline-v1.
-> Note: this is the original design. Where it says "6v6", "Map 1 Saltworks only" or "minimap (top-left)", BL-92 to BL-97 in specs/requirements.md (Longshore, team size 8, map box and radar) win.
+> Note: this is the original design. Where it says "6v6", "Map 1 Saltworks only" or "minimap (top-left)", BL-92 to BL-97 in specs/requirements/ (maps.md, bots.md, hud.md; Longshore, team size 8, map box and radar) win.
 
 ---
 

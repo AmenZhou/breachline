@@ -79,7 +79,7 @@ The Start path (click Start, phase live, gun sound, no reload) has its own brows
 | `src/audio.ts`, `public/audio/` | Sound: Web Audio, recordings and synthesis (the 9 recordings are in; the 45 Kenney clips are still to be added) |
 | `src/map/`, `maps/` | Map loading and the two maps (`scripts/build-longshore.mjs` generates Longshore) |
 | `public/textures/` | CC0 texture files with their `CREDITS.md` |
-| `specs/` | Requirements (`requirements.md`, ids BL-n), contracts and their status table |
+| `specs/` | Requirements (index `requirements.md`, text in `requirements/` by milestone and topic, ids BL-n), contracts and their status table |
 | `ai-agent/` | The test robot and its report |
 | `DESIGN.md`, `MULTIPLAYER.md` | The original game design and the plan for online play (the specs win where they differ) |
 
